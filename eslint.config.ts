@@ -245,6 +245,15 @@ export default defineConfig(
     },
   },
 
+  // ── Worker entry: copied verbatim into the Sites build ───────────────
+  {
+    files: ["sites/**/*.js"],
+    extends: [tseslint.configs.disableTypeChecked],
+    languageOptions: {
+      globals: globals.serviceworker,
+    },
+  },
+
   // ── Tests: disable type-checked linting ─────────────────────────────
   {
     files: ["tests/**/*.ts"],

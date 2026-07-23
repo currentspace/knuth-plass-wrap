@@ -67,7 +67,12 @@ function rewriteWasmImportPlugin(): Plugin {
 
 export default defineConfig(({ mode }) => {
   if (mode === "demo") {
-    return { plugins: [react()] };
+    return {
+      plugins: [react()],
+      build: {
+        outDir: "dist/client",
+      },
+    };
   }
 
   if (mode === "umd") {
