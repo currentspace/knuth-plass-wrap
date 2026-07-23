@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      justif:
+        specifier: 0.5.1
+        version: 0.5.1
       wawoff2:
         specifier: ^2.0.1
         version: 2.0.1
@@ -1354,6 +1357,9 @@ packages:
   jsx-ast-utils@3.3.5:
     resolution: {integrity: sha512-ZZow9HBI5O6EPgSJLUb8n2NKgmVWTwCvHGwFuJlMjvLFqlGG6pjirPhtdsseaLZjSibD8eegzmYpUZwoIlj2cQ==}
     engines: {node: '>=4.0'}
+
+  justif@0.5.1:
+    resolution: {integrity: sha512-jMh336YM/iIPpYnuhXZ2zk/rVOe3wnuKkpF1ytDxNqU59TCjeq0gRo33nT1rtiBvI0mpfUXElLj7zzWduwQmiQ==}
 
   keyv@4.5.4:
     resolution: {integrity: sha512-oxVHkHR/EJf2CNXnWxRLW6mg7JyCCUcG0DtEGmL2ctUo1PNTin1PUil+r/+4r5MpVgC/fn1kjsx7mjSujKqIpw==}
@@ -3108,6 +3114,8 @@ snapshots:
       array.prototype.flat: 1.3.3
       object.assign: 4.1.7
       object.values: 1.2.1
+
+  justif@0.5.1: {}
 
   keyv@4.5.4:
     dependencies:

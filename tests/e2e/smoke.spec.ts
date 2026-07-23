@@ -1,49 +1,35 @@
 import { test, expect } from "@playwright/test";
 
-test.describe("Smoke tests", () => {
+import { waitForEngines } from "./helpers";
+
+test.describe("comparison site smoke tests", () => {
   test.beforeEach(async ({ page }) => {
     await page.goto("/");
   });
 
-  test("page loads with correct title", async ({ page }) => {
-    const heading = page.locator("h1");
-    await expect(heading).toContainText("Knuth");
-  });
-
-  test("WASM initializes and suspense fallback disappears", async ({
+  test("loads the editorial comparison and both released engines", async ({
     page,
   }) => {
-    // The Suspense fallback contains "Loading font & engine..."
-    const fallback = page.getByText("Loading font & engine...");
-    await expect(fallback).toBeHidden({ timeout: 15_000 });
+    await expect(page).toHaveTitle(/knuth-plass-wrap vs Justif/);
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(
+      "Same paragraph. Two philosophies.",
+    );
+    await waitForEngines(page);
+    await expect(page.getByTestId("local-line")).toHaveCount(9);
+    await expect(page.locator(".metric-grid")).toHaveCount(2);
   });
 
-  test("both cards render", async ({ page }) => {
-    // Wait for WASM to load
-    const fallback = page.getByText("Loading font & engine...");
-    await expect(fallback).toBeHidden({ timeout: 15_000 });
-
-    // CSS card
-    const cssCard = page.getByText("CSS text-wrap: pretty", { exact: false });
-    await expect(cssCard).toBeVisible();
-
-    // Knuth-Plass card (use the exact card label)
-    const kpCard = page.getByText("Knuth–Plass — Harfrust");
-    await expect(kpCard).toBeVisible();
-  });
-
-  test("Knuth-Plass card contains rendered lines", async ({ page }) => {
-    const fallback = page.getByText("Loading font & engine...");
-    await expect(fallback).toBeHidden({ timeout: 15_000 });
-
-    // Lines are divs with white-space: nowrap
-    const lines = page.locator('div[style*="white-space: nowrap"]');
-    await expect(lines.first()).toBeVisible({ timeout: 10_000 });
-    const count = await lines.count();
-    expect(count).toBeGreaterThan(2);
-
-    // Lines contain visible text
-    const firstText = await lines.first().textContent();
-    expect(firstText?.trim().length).toBeGreaterThan(0);
+  test("uses the repository-bundled Literata font on both outputs", async ({
+    page,
+  }) => {
+    await waitForEngines(page);
+    const localFamily = await page
+      .locator(".local-output")
+      .evaluate((element) => getComputedStyle(element).fontFamily);
+    const justifFamily = await page
+      .getByTestId("justif-output")
+      .evaluate((element) => getComputedStyle(element).fontFamily);
+    expect(localFamily).toContain("Lab Literata");
+    expect(justifFamily).toContain("Lab Literata");
   });
 });

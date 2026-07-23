@@ -1,759 +1,1224 @@
 import {
-  use,
-  useState,
-  useRef,
-  useMemo,
-  useCallback,
   Suspense,
-  type ReactNode,
+  use,
+  useReducer,
+  useRef,
+  useState,
   type CSSProperties,
+  type Dispatch,
+  type ReactNode,
 } from "react";
-import { useContainerWidth } from "../hooks/useContainerWidth";
-import { usePersistPrefs } from "../hooks/usePersistPrefs";
-import { useFontHzLabels } from "../hooks/useFontHzLabels";
 import {
-  Card,
-  CSSJustifyCard,
-  CSSPrettyCard,
-  KPHarfrustCard,
-} from "../cards";
-import { FONTS, loadFontData, fontAndWasmReady, fontAndHarfrustReady } from "./fonts";
-import { SAMPLES } from "./samples";
-import { PRESETS } from "./presets";
-import { Field, Sel, Note } from "./ui";
-import { FontPicker } from "./FontPicker";
+  hasHyphenationData,
+  init,
+  layoutParagraph,
+  loadHyphenationData,
+} from "../core";
+import type { HzLine, Line } from "../core/types";
+import {
+  COMPARISON_CASES,
+  COMPARISON_FONTS,
+  COMPARISON_ROWS,
+  type ComparisonCase,
+  type ComparisonFont,
+} from "./comparison-data";
+import {
+  EMPTY_METRICS,
+  metricEqual,
+  type LayoutMetrics,
+} from "./layout-analysis";
+import {
+  useLayoutMeasurement,
+  type MetricAction,
+} from "../hooks/useLayoutMeasurement";
+import { useJustifParagraph } from "../hooks/useJustifParagraph";
+import "./comparison.css";
 
-const STORAGE_KEY = "kp-prefs";
+const LOCAL_REPO = "https://github.com/currentspace/knuth-plass-wrap";
+const JUSTIF_REPO = "https://github.com/lyallcooper/justif";
+const JUSTIF_COMMIT =
+  "https://github.com/lyallcooper/justif/tree/2210dcd0c0f7a9ece1cebb84b91c14094f3afe58";
+const HN_THREAD = "https://news.ycombinator.com/item?id=48946738";
+const EN_HYPHENATION_URL = new URL(
+  "../../crates/hypher-dynamic/tries/en.bin",
+  import.meta.url,
+).href;
 
-const REPO_URL = "https://github.com/currentspace/knuth-plass-wrap";
-const REPO_BLOB = `${REPO_URL}/blob/main`;
+type Profile = "controlled" | "product";
+type EngineKey = "local" | "justif";
 
-const INSTALL_CMDS: Record<string, string> = {
-  pnpm: "pnpm add knuth-plass-wrap",
-  npm: "npm install knuth-plass-wrap",
-  yarn: "yarn add knuth-plass-wrap",
-};
+const fontLoadCache = new Map<string, Promise<void>>();
+const engineFontCache = new Map<string, Promise<ArrayBuffer>>();
+const localLayoutCache = new Map<string, Promise<LocalLayoutResult>>();
+let engineReadyPromise: Promise<void> | null = null;
 
-function InstallSnippet(): ReactNode {
-  const [mgr, setMgr] = useState("pnpm");
-  const [copied, setCopied] = useState(false);
-  const cmd = INSTALL_CMDS[mgr];
-  return (
-    <div className="install-tabs">
-      <div className="install-tabs-bar">
-        {Object.keys(INSTALL_CMDS).map((k) => (
-          <button
-            key={k}
-            className="install-tab"
-            data-active={k === mgr}
-            onClick={() => setMgr(k)}
-          >
-            {k}
-          </button>
-        ))}
-      </div>
-      <div className="install-code">
-        <code>{cmd}</code>
-        <button
-          className="install-copy"
-          onClick={() => {
-            void navigator.clipboard.writeText(cmd);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
-          }}
-        >
-          {copied ? "copied" : "copy"}
-        </button>
-      </div>
-    </div>
-  );
+interface LocalLayoutResult {
+  lines: Line[] | HzLine[];
+  elapsedMs: number;
+  error: string | null;
 }
 
-function QuickStart(): ReactNode {
-  return (
-    <div className="code-example">
-      <div><span className="kw">import</span> {"{"} KnuthPlassWrap {"}"} <span className="kw">from</span> <span className="str">"knuth-plass-wrap/react"</span>;</div>
-      <div><span className="kw">import</span> {"{"} init {"}"} <span className="kw">from</span> <span className="str">"knuth-plass-wrap/core"</span>;</div>
-      <div style={{ opacity: 0.4 }}>&nbsp;</div>
-      <div><span className="cmt">{"// "}{`Load WASM + font, then render`}</span></div>
-      <div><span className="kw">await</span> init({"{ "}wasmUrl, fontBinary{" }"});</div>
-      <div style={{ opacity: 0.4 }}>&nbsp;</div>
-      <div>{"<"}<span className="tag">KnuthPlassWrap</span> <span className="attr">text</span>=<span className="str">{"{paragraph}"}</span> <span className="attr">width</span>=<span className="str">{"{480}"}</span> {"/>"}</div>
-    </div>
-  );
-}
-
-function loadPrefs(): Record<string, unknown> {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as Record<
-      string,
-      unknown
-    >;
-  } catch {
-    return {};
+function ensureCssFont(font: ComparisonFont): Promise<void> {
+  let promise = fontLoadCache.get(font.id);
+  if (!promise) {
+    promise = document.fonts
+      .load(`${font.weight} ${font.size}px "${font.family}"`)
+      .then(() => document.fonts.ready)
+      .then(() => undefined);
+    fontLoadCache.set(font.id, promise);
   }
+  return promise;
 }
 
-const checkboxLabelStyle: CSSProperties = {
-  fontFamily: "var(--mono)",
-  fontSize: 12,
-  cursor: "pointer",
-  display: "flex",
-  alignItems: "center",
-  gap: 4,
-  userSelect: "none",
-};
+function ensureEngineReady(): Promise<void> {
+  engineReadyPromise ??= (async () => {
+    await init();
+    if (!hasHyphenationData("en")) {
+      const response = await fetch(EN_HYPHENATION_URL);
+      if (!response.ok) {
+        throw new Error(`English hyphenation data failed: ${response.status}`);
+      }
+      loadHyphenationData("en", await response.arrayBuffer());
+    }
+  })();
+  return engineReadyPromise;
+}
 
-const sliderStyle: CSSProperties = {
-  width: "100%",
-  accentColor: "#7a5a3a",
-};
+function ensureEngineFont(font: ComparisonFont): Promise<ArrayBuffer> {
+  let promise = engineFontCache.get(font.id);
+  if (!promise) {
+    promise = Promise.all([
+      ensureEngineReady(),
+      ensureCssFont(font),
+      fetch(font.fileUrl).then((response) => {
+        if (!response.ok) {
+          throw new Error(`Font failed: ${font.fileLabel} (${response.status})`);
+        }
+        return response.arrayBuffer();
+      }),
+    ]).then(([, , binary]) => binary);
+    engineFontCache.set(font.id, promise);
+  }
+  return promise;
+}
 
-function PresetChip({
-  preset,
-  index,
-  active,
-  onSelect,
+function ensureLocalLayout(
+  fontData: ArrayBuffer,
+  font: ComparisonFont,
+  text: string,
+  width: number,
+  fontSize: number,
+  hyphenate: boolean,
+  profile: Profile,
+  signature: string,
+): Promise<LocalLayoutResult> {
+  let promise = localLayoutCache.get(signature);
+  if (!promise) {
+    promise = Promise.resolve().then(() => {
+      const started = performance.now();
+      try {
+        const lines = layoutParagraph(fontData, {
+          text,
+          fontSize,
+          lineWidth: width,
+          fontWeight: font.weight,
+          liga: true,
+          opsz: fontSize,
+          hyphenate,
+          lang: "en",
+          similarityDemerits: profile === "product" ? 2000 : 0,
+          hz:
+            profile === "product" && font.hasWidthAxis
+              ? font.hzRange
+              : undefined,
+        });
+        return {
+          lines,
+          elapsedMs: performance.now() - started,
+          error: null,
+        };
+      } catch (error) {
+        return {
+          lines: [],
+          elapsedMs: performance.now() - started,
+          error: error instanceof Error ? error.message : "Layout failed",
+        };
+      }
+    });
+    localLayoutCache.set(signature, promise);
+  }
+  return promise;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+function formatMs(value: number | null): string {
+  if (value === null) return "—";
+  if (value < 0.1) return "<0.1 ms";
+  return `${value.toFixed(value < 10 ? 1 : 0)} ms`;
+}
+
+function formatPx(value: number | null): string {
+  return value === null ? "—" : `${value.toFixed(1)} px`;
+}
+
+function formatPercent(value: number | null): string {
+  return value === null ? "—" : `${Math.round(value)}%`;
+}
+
+function LocalOutput({
+  font,
+  text,
+  width,
+  fontSize,
+  hyphenate,
+  profile,
+  signature,
+  dispatch,
 }: {
-  preset: (typeof PRESETS)[number];
-  index: number;
-  active: boolean;
-  onSelect: (i: number) => void;
+  font: ComparisonFont;
+  text: string;
+  width: number;
+  fontSize: number;
+  hyphenate: boolean;
+  profile: Profile;
+  signature: string;
+  dispatch: Dispatch<MetricAction>;
 }): ReactNode {
-  return (
-    <button
-      onClick={() => onSelect(index)}
-      style={{
-        fontFamily: "var(--mono)",
-        fontSize: 11,
-        fontWeight: active ? 600 : 400,
-        letterSpacing: "0.02em",
-        padding: "6px 12px",
-        border: active ? "1.5px solid #7a5a3a" : "1px solid #d4cfc8",
-        borderRadius: 6,
-        background: active ? "#f5efe8" : "#fff",
-        color: active ? "#5a3e1e" : "var(--text)",
-        cursor: "pointer",
-        whiteSpace: "nowrap",
-        transition: "all 0.15s ease",
-        boxShadow: active ? "0 1px 4px rgba(122,90,58,0.15)" : "none",
-      }}
-    >
-      {preset.name}
-    </button>
+  const fontData = use(ensureEngineFont(font));
+  const outputRef = useRef<HTMLDivElement>(null);
+  const lineHeight = Math.round(fontSize * 1.55);
+  const layout = use(
+    ensureLocalLayout(
+      fontData,
+      font,
+      text,
+      width,
+      fontSize,
+      hyphenate,
+      profile,
+      signature,
+    ),
   );
-}
 
-function LaTeXReferenceCard({
-  presetIdx,
-}: {
-  presetIdx: number | null;
-}): ReactNode {
-  if (presetIdx !== null) {
-    const preset = PRESETS[presetIdx];
+  useLayoutMeasurement(
+    outputRef,
+    width,
+    layout.elapsedMs,
+    signature,
+    "local",
+    dispatch,
+  );
+
+  if (layout.error) {
     return (
-      <Card label="LaTeX Reference" accent="#8b5e3c" note="LuaLaTeX · Knuth-Plass · glyph expansion">
-        <img
-          src={preset.pngPath}
-          alt={`LaTeX render: ${preset.name}`}
-          style={{
-            display: "block",
-            width: preset.lineWidthPx + 16,
-            maxWidth: "100%",
-            height: "auto",
-          }}
-        />
-      </Card>
+      <div className="output-error" role="status">
+        {layout.error}
+      </div>
     );
   }
 
   return (
-    <Card label="LaTeX Reference" accent="#8b5e3c" note="presets only">
-      <div
-        style={{
-          padding: "32px 20px",
-          textAlign: "center",
-          color: "var(--muted)",
-        }}
-      >
-        <div
-          style={{
-            fontFamily: '"Literata", Georgia, serif',
-            fontSize: 28,
-            color: "#d4cfc8",
-            marginBottom: 12,
-            lineHeight: 1,
-          }}
-        >
-          T<sub style={{ fontSize: 18, position: "relative", top: 4 }}>E</sub>X
-        </div>
-        <p
-          style={{
-            fontFamily: "var(--mono)",
-            fontSize: 12,
-            lineHeight: 1.6,
-            margin: 0,
-            maxWidth: 220,
-            marginLeft: "auto",
-            marginRight: "auto",
-          }}
-        >
-          LaTeX reference images are available for the curated presets above.
-          Select one to compare.
-        </p>
-      </div>
-    </Card>
+    <div
+      ref={outputRef}
+      className="engine-output local-output"
+      style={
+        {
+          "--measure": `${width}px`,
+          width,
+          fontFamily: `"${font.family}"`,
+          fontSize,
+          fontWeight: font.weight,
+          lineHeight: `${lineHeight}px`,
+        } as CSSProperties
+      }
+      aria-label={`knuth-plass-wrap output in ${font.label}`}
+    >
+      {layout.lines.map((line, index) => {
+        const hzLine = line as HzLine;
+        const widthAdjusted = "wdth" in hzLine && Math.abs(hzLine.wdth - 100) > 0.01;
+        const variationSettings = widthAdjusted
+          ? `'wdth' ${hzLine.wdth}, 'opsz' ${fontSize}`
+          : undefined;
+        const justified = !line.last && line.segments.length > 1;
+        return (
+          <div
+            className="kp-line"
+            data-hyphenated={line.text.endsWith("-") ? "true" : undefined}
+            data-microtype={widthAdjusted ? "true" : undefined}
+            data-testid="local-line"
+            key={`${index}-${line.text}`}
+            style={{
+              width,
+              height: lineHeight,
+              whiteSpace: "nowrap",
+              textAlign: justified ? "justify" : "start",
+              textAlignLast: justified ? "justify" : "auto",
+              fontVariationSettings: variationSettings,
+              fontOpticalSizing: widthAdjusted ? "none" : "auto",
+            }}
+          >
+            {line.text}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
-function HarfrustCardArea({
-  text,
+function JustifOutput({
   font,
-  fontIdx,
-  lineWidth,
-  fontWeight,
+  html,
+  width,
   fontSize,
-  lineHeight,
   hyphenate,
-  similarity,
+  profile,
+  signature,
+  dispatch,
 }: {
-  text: string;
-  font: (typeof FONTS)[number];
-  fontIdx: number;
-  lineWidth: number;
-  fontWeight: number;
+  font: ComparisonFont;
+  html: string;
+  width: number;
   fontSize: number;
-  lineHeight: number;
   hyphenate: boolean;
-  similarity: boolean;
+  profile: Profile;
+  signature: string;
+  dispatch: Dispatch<MetricAction>;
 }): ReactNode {
-  const { wdthRange, fontBinary, fontBinaryMap } = use(fontAndHarfrustReady(fontIdx));
-  if (fontBinary.byteLength === 0 && !fontBinaryMap) return null;
-  return (
-    <KPHarfrustCard
-      text={text}
-      width={lineWidth}
-      fontBinary={fontBinary}
-      fontBinaryMap={fontBinaryMap}
-      fontFamily={font.family}
-      fontSize={fontSize}
-      fontWeight={fontWeight}
-      lineHeight={lineHeight}
-      wdthRange={wdthRange}
-      hyphenate={hyphenate}
-      similarity={similarity}
-      sourceUrl={`${REPO_BLOB}/src/cards/KPHarfrustCard.tsx`}
-    />
-  );
-}
+  use(ensureCssFont(font));
+  const outputRef = useRef<HTMLParagraphElement>(null);
+  const statusRef = useRef<HTMLSpanElement>(null);
+  const lineHeight = Math.round(fontSize * 1.55);
 
-function CardArea({
-  text,
-  font,
-  fontIdx,
-  lineWidth,
-  fontWeight,
-  fontSize,
-  lineHeight,
-  hyphenate,
-  similarity,
-  presetIdx,
-}: {
-  text: string;
-  font: (typeof FONTS)[number];
-  fontIdx: number;
-  lineWidth: number;
-  fontWeight: number;
-  fontSize: number;
-  lineHeight: number;
-  hyphenate: boolean;
-  similarity: boolean;
-  presetIdx: number | null;
-}): ReactNode {
-  use(fontAndWasmReady(fontIdx));
-
-  const styledFont = useMemo(
-    () => ({
-      ...font,
-      size: fontSize,
-      weight: fontWeight,
-      lineHeight,
-      css: `${fontWeight} ${fontSize}px ${font.family}`,
-    }),
-    [font, fontSize, fontWeight, lineHeight],
-  );
-
-  const harfrustFallback = (
-    <Card label="Knuth-Plass -- Harfrust" accent="#1a6b5a" note="loading...">
-      <div style={{ padding: "20px 0", color: "#a09890", fontSize: 14 }}>
-        Loading font binary...
-      </div>
-    </Card>
-  );
+  useJustifParagraph({
+    elementRef: outputRef,
+    statusRef,
+    html,
+    width,
+    hyphenate,
+    profile,
+    signature,
+    dispatch,
+  });
 
   return (
     <>
-      <div className="card-grid">
-        <CSSJustifyCard
-          text={text}
-          font={styledFont}
-          lineWidth={lineWidth}
-          hyphenate={hyphenate}
-          sourceUrl={`${REPO_BLOB}/src/cards/CSSJustifyCard.tsx`}
-        />
-        <CSSPrettyCard
-          text={text}
-          font={styledFont}
-          lineWidth={lineWidth}
-          hyphenate={hyphenate}
-          sourceUrl={`${REPO_BLOB}/src/cards/CSSPrettyCard.tsx`}
-        />
-        <Suspense fallback={harfrustFallback}>
-          <HarfrustCardArea
-            text={text}
-            font={font}
-            fontIdx={fontIdx}
-            lineWidth={lineWidth}
-            fontWeight={fontWeight}
-            fontSize={fontSize}
-            lineHeight={lineHeight}
-            hyphenate={hyphenate}
-            similarity={similarity}
-          />
-        </Suspense>
-      </div>
-      <LaTeXReferenceCard presetIdx={presetIdx} />
+      <p
+        ref={outputRef}
+        className="engine-output justif-output"
+        data-testid="justif-output"
+        style={
+          {
+            "--measure": `${width}px`,
+            width,
+            fontFamily: `"${font.family}"`,
+            fontSize,
+            fontWeight: font.weight,
+            lineHeight: `${lineHeight}px`,
+            textAlign: "justify",
+            fontOpticalSizing: "auto",
+          } as CSSProperties
+        }
+        lang="en"
+        aria-label={`Justif output in ${font.label}`}
+      />
+      <span ref={statusRef} className="engine-status" data-state="busy">
+        <span aria-hidden="true" />
+        <span data-status-label>enhancing</span>
+      </span>
     </>
   );
 }
 
-export default function App(): ReactNode {
-  const [saved] = useState(loadPrefs);
-
-  const [textKey, setTextKey] = useState<string>(() => {
-    const v = saved.textKey;
-    return typeof v === "string" && v in SAMPLES ? v : "Knuth on TeX";
-  });
-  const [custom, setCustom] = useState<string>(() =>
-    typeof saved.custom === "string" ? saved.custom : "",
+function LoadingOutput({ width }: { width: number }): ReactNode {
+  return (
+    <div className="output-loading" style={{ width }} role="status">
+      <span />
+      Loading the real font and layout engine…
+    </div>
   );
-  const [isCustom, setIsCustom] = useState<boolean>(
-    () => saved.isCustom === true,
-  );
-  const [fontIdx, setFontIdx] = useState<number>(() => {
-    const v = saved.fontIdx;
-    return typeof v === "number" && v >= 0 && v < FONTS.length ? v : 0;
-  });
-  const [pct, setPct] = useState<number>(() => {
-    const v = saved.pct;
-    return typeof v === "number" && v >= 0 && v <= 1 ? v : 0.55;
-  });
-  const [hyphenate, setHyphenate] = useState<boolean>(
-    () => saved.hyphenate === true,
-  );
-  const [similarity, setSimilarity] = useState<boolean>(
-    () => saved.similarity === true,
-  );
-  const [weight, setWeight] = useState<number>(() => {
-    const v = saved.weight;
-    return typeof v === "number" && v >= 100 && v <= 900 ? v : 400;
-  });
-  const [fSize, setFSize] = useState<number>(() => {
-    const v = saved.fSize;
-    return typeof v === "number" && v >= 10 && v <= 32 ? v : 0;
-  });
-  const [lhMult, setLhMult] = useState<number>(() => {
-    const v = saved.lhMult;
-    return typeof v === "number" && v >= 1 && v <= 2.5 ? v : 1.6;
-  });
-  const [presetIdx, setPresetIdx] = useState<number | null>(() => {
-    const v = saved.presetIdx;
-    return typeof v === "number" && v >= 0 && v < PRESETS.length ? v : null;
-  });
+}
 
-  const wrapRef = useRef<HTMLDivElement>(null);
-
-  const prefsObj = useMemo(
-    () => ({
-      textKey,
-      fontIdx,
-      pct,
-      hyphenate,
-      similarity,
-      isCustom,
-      custom,
-      weight,
-      fSize,
-      lhMult,
-      presetIdx,
-    }),
-    [textKey, fontIdx, pct, hyphenate, similarity, isCustom, custom, weight, fSize, lhMult, presetIdx],
-  );
-  usePersistPrefs(STORAGE_KEY, prefsObj);
-
-  const hzLabels = useFontHzLabels(loadFontData, FONTS.length);
-  const maxW = useContainerWidth(wrapRef, 48);
-
-  const text = isCustom && custom.trim() ? custom : SAMPLES[textKey];
-  const font = FONTS[fontIdx];
-  const fontSize = fSize > 0 ? fSize : font.size;
-  const lineHeight = Math.round(fontSize * lhMult);
-  const sliderWidth = Math.max(
-    160,
-    Math.round(160 + pct * (Math.max(200, maxW) - 160)),
-  );
-  const lineWidth = presetIdx !== null ? PRESETS[presetIdx].lineWidthPx : sliderWidth;
-
-  const clearPreset = useCallback(() => setPresetIdx(null), []);
-
-  const applyPreset = useCallback((idx: number) => {
-    const p = PRESETS[idx];
-    setPresetIdx(idx);
-    setTextKey(p.textKey);
-    setIsCustom(false);
-    setFontIdx(p.fontIdx);
-    setWeight(p.weight);
-    setFSize(p.fontSize);
-    setLhMult(p.lhMult);
-
-    const mW = Math.max(200, maxW);
-    const targetPct = (p.lineWidthPx - 160) / (mW - 160);
-    setPct(Math.max(0, Math.min(1, targetPct)));
-  }, [maxW]);
-
-  const onTextChange = useCallback((v: string) => {
-    clearPreset();
-    if (v === "__c") setIsCustom(true);
-    else {
-      setIsCustom(false);
-      setTextKey(v);
-    }
-  }, [clearPreset]);
-
-  const onFontChange = useCallback((v: number) => { clearPreset(); setFontIdx(v); }, [clearPreset]);
-  const onPctChange = useCallback((v: number) => { clearPreset(); setPct(v); }, [clearPreset]);
-  const onWeightChange = useCallback((v: number) => { clearPreset(); setWeight(v); }, [clearPreset]);
-  const onSizeChange = useCallback((v: number) => { clearPreset(); setFSize(v); }, [clearPreset]);
-  const onLeadingChange = useCallback((v: number) => { clearPreset(); setLhMult(v); }, [clearPreset]);
-  const onHyphenateChange = useCallback((v: boolean) => { clearPreset(); setHyphenate(v); }, [clearPreset]);
-  const onSimilarityChange = useCallback((v: boolean) => { clearPreset(); setSimilarity(v); }, [clearPreset]);
+function MetricGrid({
+  metrics,
+  engine,
+}: {
+  metrics: LayoutMetrics;
+  engine: EngineKey;
+}): ReactNode {
+  const cells = [
+    ["Lines", metrics.lines > 0 ? String(metrics.lines) : "—"],
+    ["Hyphen breaks", String(metrics.hyphens)],
+    ["Space spread", formatPx(metrics.gapSpread)],
+    ["Last-line fill", formatPercent(metrics.lastLineFill)],
+    ["Microtype lines", String(metrics.microLines)],
+    [engine === "local" ? "WASM compute" : "DOM apply", formatMs(metrics.elapsedMs)],
+  ];
 
   return (
-    <div
-      style={
-        {
-          "--mono": '"DM Mono", "SF Mono", Menlo, monospace',
-          "--text": "#2a2623",
-          "--muted": "#a09890",
-          minHeight: "100vh",
-          background: "#f4f1ec",
-          fontFamily: "var(--mono)",
-          color: "var(--text)",
-        } as CSSProperties
-      }
+    <dl className="metric-grid" aria-label={`${engine} live measurements`}>
+      {cells.map(([label, value]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function EngineCard({
+  engine,
+  metrics,
+  children,
+  richCase,
+  width,
+}: {
+  engine: EngineKey;
+  metrics: LayoutMetrics;
+  children: ReactNode;
+  richCase: boolean;
+  width: number;
+}): ReactNode {
+  const local = engine === "local";
+  return (
+    <article
+      className={`engine-card engine-card-${engine}`}
+      style={{ "--card-measure": `${width}px` } as CSSProperties}
     >
-      <div
-        ref={wrapRef}
-        style={{ maxWidth: 1200, margin: "0 auto", padding: "0 24px" }}
-      >
-        <header style={{ paddingTop: 44 }}>
-          <div
-            style={{
-              fontSize: 10,
-              letterSpacing: "0.14em",
-              textTransform: "uppercase",
-              color: "var(--muted)",
-              marginBottom: 8,
-            }}
-          >
-            Paragraph Formatting
+      <header className="engine-card-header">
+        <div>
+          <span className="engine-index">{local ? "A" : "B"}</span>
+          <div>
+            <p>{local ? "font binary → line records" : "HTML → enhanced HTML"}</p>
+            <h3>{local ? "knuth-plass-wrap" : "Justif"}</h3>
           </div>
-          <h1
-            style={{
-              fontFamily: '"Literata", Georgia, serif',
-              fontSize: 26,
-              fontWeight: 700,
-              margin: 0,
-              color: "#1a1815",
-              lineHeight: 1.3,
-            }}
-          >
-            Knuth–Plass Line Breaking
-          </h1>
-          <p
-            style={{
-              fontFamily: '"Literata", Georgia, serif',
-              fontSize: 15,
-              color: "#716b64",
-              marginTop: 8,
-              lineHeight: 1.6,
-            }}
-          >
-            TeX's optimal paragraph-formatting algorithm in JavaScript. Compare
-            browser-native layout with Knuth–Plass optimal breaking and the
-            authoritative LaTeX reference.
-          </p>
+        </div>
+        <span className="version-chip">{local ? "v2.0.0" : "v0.5.1"}</span>
+      </header>
 
-          <div className="badges-row">
-            <img alt="npm version" src="https://img.shields.io/npm/v/knuth-plass-wrap?color=%237a5a3a&labelColor=%23f4f1ec" />
-            <img alt="npm bundle size" src="https://img.shields.io/bundlephobia/minzip/knuth-plass-wrap?color=%237a5a3a&labelColor=%23f4f1ec" />
-            <img alt="GitHub stars" src="https://img.shields.io/github/stars/currentspace/knuth-plass-wrap?style=flat&color=%237a5a3a&labelColor=%23f4f1ec" />
-            <img alt="license" src="https://img.shields.io/npm/l/knuth-plass-wrap?color=%237a5a3a&labelColor=%23f4f1ec" />
-          </div>
+      <div className="engine-feature-strip">
+        {local ? (
+          <>
+            <span>Rust / WASM</span>
+            <span>Harfrust shaping</span>
+            <span>headless API</span>
+          </>
+        ) : (
+          <>
+            <span>TypeScript</span>
+            <span>Canvas + DOM</span>
+            <span>progressive</span>
+          </>
+        )}
+      </div>
 
-          <div className="hero-actions">
-            <a className="hero-btn hero-btn-primary" href={REPO_URL} target="_blank" rel="noopener noreferrer">
-              GitHub
-            </a>
-          </div>
+      <div className="output-frame">
+        <div className="ruler ruler-left" aria-hidden="true" />
+        <div className="ruler ruler-right" aria-hidden="true" />
+        <div className="output-scroll">{children}</div>
+      </div>
 
-          <InstallSnippet />
-          <QuickStart />
-        </header>
+      <MetricGrid metrics={metrics} engine={engine} />
 
-        <div
-          style={{
-            position: "sticky",
-            top: 0,
-            zIndex: 10,
-            background: "#f4f1ec",
-            borderBottom: "1px solid #dcd8d1",
-            margin: "24px -24px 0",
-            padding: "12px 24px 14px",
-          }}
+      <p className="metric-caveat">
+        {local
+          ? "Compute time covers the synchronous WASM layout call only."
+          : "Apply time includes this paragraph’s DOM scan, measurement, and initial write."}
+      </p>
+
+      {richCase && (
+        <div className="semantic-result">
+          <span>{metrics.semanticNodes}</span>
+          {local
+            ? " inline semantic elements: the public input is plain text."
+            : " inline semantic elements remain in the enhanced paragraph."}
+        </div>
+      )}
+
+      {metrics.overhang > 0.75 && (
+        <p className="overhang-note">
+          Edge paint reaches {metrics.overhang.toFixed(1)} px past the measure
+          {local ? "." : " (often intentional punctuation protrusion)."}
+        </p>
+      )}
+    </article>
+  );
+}
+
+function ProfileSwitch({
+  value,
+  onChange,
+}: {
+  value: Profile;
+  onChange: (profile: Profile) => void;
+}): ReactNode {
+  return (
+    <fieldset className="profile-switch">
+      <legend>Comparison profile</legend>
+      <div>
+        <button
+          type="button"
+          aria-pressed={value === "controlled"}
+          onClick={() => onChange("controlled")}
         >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              marginBottom: 12,
-              overflowX: "auto",
-            }}
+          <span>Core only</span>
+          <small>matched flex · no microtype</small>
+        </button>
+        <button
+          type="button"
+          aria-pressed={value === "product"}
+          onClick={() => onChange("product")}
+        >
+          <span>Product features</span>
+          <small>each project’s native strengths</small>
+        </button>
+      </div>
+    </fieldset>
+  );
+}
+
+interface MetricsState {
+  signature: string;
+  values: Record<EngineKey, LayoutMetrics>;
+}
+
+function metricsReducer(
+  state: MetricsState,
+  action: MetricAction,
+): MetricsState {
+  const currentValues =
+    state.signature === action.signature
+      ? state.values
+      : { local: EMPTY_METRICS, justif: EMPTY_METRICS };
+  if (metricEqual(currentValues[action.engine], action.metrics)) {
+    return state.signature === action.signature
+      ? state
+      : { signature: action.signature, values: currentValues };
+  }
+  return {
+    signature: action.signature,
+    values: { ...currentValues, [action.engine]: action.metrics },
+  };
+}
+
+function LiveLab(): ReactNode {
+  const [caseId, setCaseId] = useState("balanced");
+  const activeCase =
+    COMPARISON_CASES.find((candidate) => candidate.id === caseId) ??
+    COMPARISON_CASES[0];
+  const [fontId, setFontId] = useState(activeCase.recommendedFont);
+  const [width, setWidth] = useState(activeCase.recommendedWidth);
+  const [fontSize, setFontSize] = useState(18);
+  const [hyphenate, setHyphenate] = useState(true);
+  const [profile, setProfile] = useState<Profile>("controlled");
+  const [customText, setCustomText] = useState("");
+
+  const font =
+    COMPARISON_FONTS.find((candidate) => candidate.id === fontId) ??
+    COMPARISON_FONTS[0];
+  const text = customText.trim() || activeCase.text;
+  const html =
+    customText.trim().length > 0
+      ? escapeHtml(customText)
+      : (activeCase.html ?? escapeHtml(activeCase.text));
+  const signature = `${caseId}-${fontId}-${width}-${fontSize}-${hyphenate}-${profile}-${text}`;
+  const [metricsState, dispatch] = useReducer(metricsReducer, {
+    signature,
+    values: { local: EMPTY_METRICS, justif: EMPTY_METRICS },
+  });
+  const metrics =
+    metricsState.signature === signature
+      ? metricsState.values
+      : { local: EMPTY_METRICS, justif: EMPTY_METRICS };
+
+  const activateCase = (nextCase: ComparisonCase): void => {
+    setCaseId(nextCase.id);
+    setFontId(nextCase.recommendedFont);
+    setWidth(nextCase.recommendedWidth);
+    setFontSize(
+      COMPARISON_FONTS.find((font) => font.id === nextCase.recommendedFont)
+        ?.size ?? 18,
+    );
+    setCustomText("");
+  };
+
+  return (
+    <section className="lab-section" id="live-lab" aria-labelledby="lab-title">
+      <div className="section-heading lab-heading">
+        <div>
+          <span className="section-number">01 / Live evidence</span>
+          <h2 id="lab-title">One input. Both released engines.</h2>
+        </div>
+        <p>
+          The panes use the same repository-bundled TTF, content-box width,
+          font size, and English hyphenation setting. Measurements are read
+          from the painted DOM in this browser.
+        </p>
+      </div>
+
+      <div className="case-picker" role="list" aria-label="Comparison tests">
+        {COMPARISON_CASES.map((testCase) => (
+          <button
+            key={testCase.id}
+            type="button"
+            role="listitem"
+            aria-pressed={activeCase.id === testCase.id}
+            onClick={() => activateCase(testCase)}
           >
-            <span
-              style={{
-                fontFamily: "var(--mono)",
-                fontSize: 10,
-                fontWeight: 500,
-                letterSpacing: "0.1em",
-                textTransform: "uppercase",
-                color: "var(--muted)",
-                flexShrink: 0,
+            <span>{testCase.number}</span>
+            <strong>{testCase.shortLabel}</strong>
+          </button>
+        ))}
+      </div>
+
+      <div className="test-brief">
+        <div>
+          <span>Current test</span>
+          <h3>{activeCase.label}</h3>
+          <p>{activeCase.description}</p>
+        </div>
+        <p className="test-signal">
+          <span aria-hidden="true">↳</span>
+          {activeCase.signal}
+        </p>
+      </div>
+
+      <div className="lab-controls">
+        <ProfileSwitch value={profile} onChange={setProfile} />
+
+        <fieldset className="control-cluster">
+          <legend>Shared input</legend>
+          <label>
+            <span>Real font file</span>
+            <select
+              value={fontId}
+              onChange={(event) => {
+                const next = COMPARISON_FONTS.find(
+                  (candidate) => candidate.id === event.target.value,
+                );
+                setFontId(event.target.value);
+                if (next) setFontSize(next.size);
               }}
             >
-              Presets
+              {COMPARISON_FONTS.map((candidate) => (
+                <option key={candidate.id} value={candidate.id}>
+                  {candidate.label}
+                  {candidate.hasWidthAxis ? " · wdth" : ""}
+                </option>
+              ))}
+            </select>
+            <small>{font.fileLabel}</small>
+          </label>
+
+          <label className="range-control">
+            <span>
+              Measure <output>{width} px</output>
             </span>
-            {PRESETS.map((p, i) => (
-              <PresetChip
-                key={i}
-                preset={p}
-                index={i}
-                active={presetIdx === i}
-                onSelect={applyPreset}
-              />
-            ))}
-          </div>
-
-          <div style={{ borderTop: "1px solid #eae7e1", margin: "0 0 10px" }} />
-
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              gap: 14,
-              alignItems: "flex-end",
-            }}
-          >
-            <Field label="Text">
-              <Sel
-                value={isCustom ? "__c" : textKey}
-                onChange={onTextChange}
-                opts={[
-                  ...Object.keys(SAMPLES).map(
-                    (k) => [k, k] as [string, string],
-                  ),
-                  ["__c", "Custom\u2026"],
-                ]}
-              />
-            </Field>
-            <Field label="Typeface">
-              <FontPicker
-                value={fontIdx}
-                onChange={onFontChange}
-                fonts={FONTS}
-                hzLabels={hzLabels}
-              />
-            </Field>
-
-            <div style={{ width: 1, height: 28, background: "#dcd8d1", flexShrink: 0 }} />
-
-            <div style={{ flex: 1, minWidth: 120, maxWidth: 260 }}>
-              <Field label={`Measure \u2014 ${lineWidth} px${presetIdx !== null ? " (preset)" : ""}`}>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.005}
-                  value={pct}
-                  onChange={(e) => onPctChange(+e.target.value)}
-                  style={sliderStyle}
-                />
-              </Field>
-            </div>
-            <div style={{ minWidth: 100, maxWidth: 140 }}>
-              <Field label={`Weight \u2014 ${weight}`}>
-                <input
-                  type="range"
-                  min={100}
-                  max={900}
-                  step={1}
-                  value={weight}
-                  onChange={(e) => onWeightChange(+e.target.value)}
-                  style={sliderStyle}
-                />
-              </Field>
-            </div>
-            <div style={{ minWidth: 90, maxWidth: 120 }}>
-              <Field label={`Size \u2014 ${fontSize} px`}>
-                <input
-                  type="range"
-                  min={10}
-                  max={32}
-                  step={1}
-                  value={fSize > 0 ? fSize : font.size}
-                  onChange={(e) => onSizeChange(+e.target.value)}
-                  style={sliderStyle}
-                />
-              </Field>
-            </div>
-            <div style={{ minWidth: 90, maxWidth: 140 }}>
-              <Field label={`Leading \u2014 ${lhMult.toFixed(1)}x (${lineHeight} px)`}>
-                <input
-                  type="range"
-                  min={1}
-                  max={2.5}
-                  step={0.1}
-                  value={lhMult}
-                  onChange={(e) => onLeadingChange(+e.target.value)}
-                  style={sliderStyle}
-                />
-              </Field>
-            </div>
-
-            <div style={{ width: 1, height: 28, background: "#dcd8d1", flexShrink: 0 }} />
-
-            <label style={checkboxLabelStyle}>
-              <input
-                type="checkbox"
-                checked={hyphenate}
-                onChange={(e) => onHyphenateChange(e.target.checked)}
-              />
-              Hyphens
-            </label>
-            <label style={checkboxLabelStyle}>
-              <input
-                type="checkbox"
-                checked={similarity}
-                onChange={(e) => onSimilarityChange(e.target.checked)}
-              />
-              Similarity
-            </label>
-          </div>
-        </div>
-
-        {isCustom && (
-          <textarea
-            rows={3}
-            placeholder="Paste a paragraph\u2026"
-            value={custom}
-            onChange={(e) => { clearPreset(); setCustom(e.target.value); }}
-            style={{
-              marginTop: 10,
-              width: "100%",
-              boxSizing: "border-box",
-              fontFamily: '"Literata", Georgia, serif',
-              fontSize: 15,
-              padding: "10px 14px",
-              border: "1px solid #d4cfc8",
-              borderRadius: 6,
-              background: "#fff",
-              resize: "vertical",
-            }}
-          />
-        )}
-
-        <div style={{ marginTop: 32, paddingBottom: 8 }}>
-          <Suspense
-            fallback={
-              <div style={{ padding: "40px 0", color: "var(--muted)", fontSize: 13 }}>
-                Loading font &amp; engine...
-              </div>
-            }
-          >
-            <CardArea
-              text={text}
-              font={font}
-              fontIdx={fontIdx}
-              lineWidth={lineWidth}
-              fontWeight={weight}
-              fontSize={fontSize}
-              lineHeight={lineHeight}
-              hyphenate={hyphenate}
-              similarity={similarity}
-              presetIdx={presetIdx}
+            <input
+              type="range"
+              min="230"
+              max="520"
+              step="2"
+              value={width}
+              onChange={(event) => setWidth(Number(event.target.value))}
             />
-          </Suspense>
-        </div>
+          </label>
 
-        <div
-          style={{
-            marginBottom: 24,
-            background: "#eae7e1",
-            borderRadius: 8,
-            padding: "20px 24px",
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-            gap: 18,
-          }}
-        >
-          <Note title="The algorithm">
-            Text is modelled as <em>boxes</em> (words), stretchable{" "}
-            <em>glue</em> (spaces), and <em>penalties</em>. Dynamic programming
-            finds globally optimal breakpoints minimising total demerits — the
-            same technique TeX has used since 1981.
-          </Note>
-          <Note title="Browser vs optimal">
-            Browser justification decides each line in isolation and can create
-            rivers of whitespace. Knuth–Plass considers the entire paragraph,
-            trading a slightly loose early line to prevent bad spacing later.
-          </Note>
-          <Note title="LaTeX reference">
-            The LaTeX column renders the same paragraph with LuaLaTeX using the
-            identical font file and Knuth–Plass parameters — the gold standard
-            for comparison.
-          </Note>
-        </div>
+          <label className="range-control">
+            <span>
+              Type size <output>{fontSize} px</output>
+            </span>
+            <input
+              type="range"
+              min="14"
+              max="24"
+              step="1"
+              value={fontSize}
+              onChange={(event) => setFontSize(Number(event.target.value))}
+            />
+          </label>
 
-        <div style={{ paddingBottom: 52 }}>
-          <div className="footer-links">
-            <a href={REPO_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
-            <a href="https://www.npmjs.com/package/knuth-plass-wrap" target="_blank" rel="noopener noreferrer">npm</a>
-            <a href="https://unpkg.com/knuth-plass-wrap/" target="_blank" rel="noopener noreferrer">unpkg</a>
-            <a href="https://cdn.jsdelivr.net/npm/knuth-plass-wrap/" target="_blank" rel="noopener noreferrer">jsdelivr</a>
-          </div>
-          <div
-            style={{
-              fontFamily: "var(--mono)",
-              fontSize: 11,
-              color: "var(--muted)",
-              marginTop: 12,
-            }}
+          <label className="check-control">
+            <input
+              type="checkbox"
+              checked={hyphenate}
+              onChange={(event) => setHyphenate(event.target.checked)}
+            />
+            <span>
+              Hyphenation
+              <small>English patterns in both engines</small>
+            </span>
+          </label>
+        </fieldset>
+
+        <details className="custom-text-control">
+          <summary>Edit the paragraph</summary>
+          <label>
+            <span>Plain-text override</span>
+            <textarea
+              rows={4}
+              value={customText}
+              placeholder={activeCase.text}
+              onChange={(event) => setCustomText(event.target.value)}
+            />
+          </label>
+          {customText && (
+            <button type="button" onClick={() => setCustomText("")}>
+              Restore test copy
+            </button>
+          )}
+        </details>
+      </div>
+
+      <div className="profile-disclosure" data-profile={profile}>
+        <strong>
+          {profile === "controlled"
+            ? "Controlled profile"
+            : "Product-features profile"}
+        </strong>
+        <span>
+          {profile === "controlled"
+            ? "Local Hz/similarity are off; Justif expansion, tracking, protrusion, hanging punctuation, and last-line floor are off. Space stretch/shrink is matched at +50%/−20%."
+            : "knuth-plass-wrap enables similarity and ±2% wdth where the font supports it. Justif uses its defaults: wdth expansion, tracking, protrusion, hanging punctuation, and a one-third last-line target."}
+        </span>
+      </div>
+
+      <div className="comparison-overflow">
+        <div className="comparison-grid" key={signature}>
+          <EngineCard
+            engine="local"
+            metrics={metrics.local}
+            richCase={Boolean(activeCase.html) && !customText}
+            width={width}
           >
-            MIT License
-          </div>
+            <Suspense fallback={<LoadingOutput width={width} />}>
+              <LocalOutput
+                font={font}
+                text={text}
+                width={width}
+                fontSize={fontSize}
+                hyphenate={hyphenate}
+                profile={profile}
+                signature={signature}
+                dispatch={dispatch}
+              />
+            </Suspense>
+          </EngineCard>
+
+          <EngineCard
+            engine="justif"
+            metrics={metrics.justif}
+            richCase={Boolean(activeCase.html) && !customText}
+            width={width}
+          >
+            <Suspense fallback={<LoadingOutput width={width} />}>
+              <JustifOutput
+                font={font}
+                html={html}
+                width={width}
+                fontSize={fontSize}
+                hyphenate={hyphenate}
+                profile={profile}
+                signature={signature}
+                dispatch={dispatch}
+              />
+            </Suspense>
+          </EngineCard>
         </div>
       </div>
+
+      <div className="measurement-key" role="note">
+        <strong>How to read the live numbers</strong>
+        <p>
+          “Space spread” is the widest minus narrowest painted inter-word gap
+          across non-final lines; lower can indicate a more even page color,
+          but it is not a universal quality score. “Microtype lines” counts
+          lines with measurable wdth, tracking, or word-spacing changes.
+          Single-run times describe different work and are deliberately not
+          ranked.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function ArchitectureSection(): ReactNode {
+  return (
+    <section className="architecture-section" id="architecture" aria-labelledby="architecture-title">
+      <div className="section-heading">
+        <div>
+          <span className="section-number">02 / Under the hood</span>
+          <h2 id="architecture-title">Same algorithmic family. Different boundary.</h2>
+        </div>
+        <p>
+          “Both use Knuth–Plass” is true and still incomplete. Their most
+          consequential decision is where font truth comes from and what shape
+          the result must keep.
+        </p>
+      </div>
+
+      <div className="pipeline-grid">
+        <article className="pipeline-card pipeline-local">
+          <header>
+            <span>A</span>
+            <div>
+              <p>knuth-plass-wrap</p>
+              <h3>Own the measurement model</h3>
+            </div>
+          </header>
+          <ol>
+            <li>
+              <span>01</span>
+              <div>
+                <strong>Read exact font bytes</strong>
+                <p>TTF/OTF input is parsed and shaped inside WASM.</p>
+              </div>
+            </li>
+            <li>
+              <span>02</span>
+              <div>
+                <strong>Shape with Harfrust</strong>
+                <p>Glyph advances feed UAX #14 boxes, glue, and penalties.</p>
+              </div>
+            </li>
+            <li>
+              <span>03</span>
+              <div>
+                <strong>Choose global breaks</strong>
+                <p>Active nodes accumulate cubic badness and demerits.</p>
+              </div>
+            </li>
+            <li>
+              <span>04</span>
+              <div>
+                <strong>Return line records</strong>
+                <p>React is one renderer; Canvas, SVG, and Node are possible.</p>
+              </div>
+            </li>
+          </ol>
+        </article>
+
+        <article className="pipeline-card pipeline-justif">
+          <header>
+            <span>B</span>
+            <div>
+              <p>Justif</p>
+              <h3>Meet the browser where it is</h3>
+            </div>
+          </header>
+          <ol>
+            <li>
+              <span>01</span>
+              <div>
+                <strong>Scan styled inline DOM</strong>
+                <p>Text runs retain computed fonts, links, emphasis, and code.</p>
+              </div>
+            </li>
+            <li>
+              <span>02</span>
+              <div>
+                <strong>Measure through the browser</strong>
+                <p>Canvas handles ordinary runs; DOM probes cover harder CSS.</p>
+              </div>
+            </li>
+            <li>
+              <span>03</span>
+              <div>
+                <strong>Break and allocate microtype</strong>
+                <p>Spacing, wdth, tracking, protrusion, and endings share the work.</p>
+              </div>
+            </li>
+            <li>
+              <span>04</span>
+              <div>
+                <strong>Rewrite, verify, correct</strong>
+                <p>Inline spans and real break joints are checked against DOM geometry.</p>
+              </div>
+            </li>
+          </ol>
+        </article>
+      </div>
+
+      <div className="architecture-verdict">
+        <p>the actual fork in the road</p>
+        <div>
+          <strong>Deterministic, explicit font input</strong>
+          <span aria-hidden="true">↔</span>
+          <strong>Faithful, progressive HTML integration</strong>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ComparisonMatrix(): ReactNode {
+  return (
+    <section className="matrix-section" id="matrix" aria-labelledby="matrix-title">
+      <div className="section-heading">
+        <div>
+          <span className="section-number">03 / Side-by-side</span>
+          <h2 id="matrix-title">The implementation ledger</h2>
+        </div>
+        <p>
+          This is a current-code comparison, pinned to this repo at v2.0.0 and
+          released Justif v0.5.1—not a generic comparison of every possible
+          HarfBuzz or Knuth–Plass implementation.
+        </p>
+      </div>
+
+      <div className="matrix-scroll">
+        <table className="comparison-table">
+          <thead>
+            <tr>
+              <th scope="col">Question</th>
+              <th scope="col">
+                <span>A</span>
+                knuth-plass-wrap
+              </th>
+              <th scope="col">
+                <span>B</span>
+                Justif
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {COMPARISON_ROWS.map((row) => (
+              <tr key={row.criterion}>
+                <th scope="row">{row.criterion}</th>
+                <td>{row.local}</td>
+                <td>{row.justif}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function TradeoffsSection(): ReactNode {
+  return (
+    <section className="tradeoffs-section" id="tradeoffs" aria-labelledby="tradeoffs-title">
+      <div className="section-heading">
+        <div>
+          <span className="section-number">04 / Pros & cons</span>
+          <h2 id="tradeoffs-title">Choose the failure mode you can own.</h2>
+        </div>
+        <p>
+          Neither project dominates every axis. The right choice follows your
+          rendering boundary, font access, semantic requirements, and tolerance
+          for browser-specific measurement work.
+        </p>
+      </div>
+
+      <div className="tradeoff-grid">
+        <article className="tradeoff-card tradeoff-local">
+          <div className="tradeoff-title">
+            <span>A</span>
+            <div>
+              <p>knuth-plass-wrap</p>
+              <h3>Best when lines are your data</h3>
+            </div>
+          </div>
+          <div className="tradeoff-columns">
+            <div>
+              <h4>Advantages</h4>
+              <ul>
+                <li>Shapes the supplied font binary rather than a browser approximation.</li>
+                <li>Headless line data works beyond ordinary article DOM.</li>
+                <li>Rust/WASM engine and reusable font handles isolate the core.</li>
+                <li>UAX #14 opportunities and 17 on-demand hyphenation tries.</li>
+                <li>Optional wdth-axis Hz adjustment measures the actual line text.</li>
+              </ul>
+            </div>
+            <div>
+              <h4>Costs & limits</h4>
+              <ul>
+                <li>The public paragraph model is one plain string, one font, one width.</li>
+                <li>No inline links, emphasis, fallback-font shaping, floats, or variable line measures.</li>
+                <li>The React renderer creates structural div boundaries per line.</li>
+                <li>writingMode is accepted but horizontal width is still the optimization axis.</li>
+                <li>Measurement/render drift remains possible; the repo demo carries a 10 px safety allowance.</li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+        <article className="tradeoff-card tradeoff-justif">
+          <div className="tradeoff-title">
+            <span>B</span>
+            <div>
+              <p>Justif</p>
+              <h3>Best when the paragraph must stay HTML</h3>
+            </div>
+          </div>
+          <div className="tradeoff-columns">
+            <div>
+              <h4>Advantages</h4>
+              <ul>
+                <li>Progressively enhances existing markup and keeps native fallback.</li>
+                <li>Preserves wrapping links, emphasis, code, selection, search, and assistive semantics.</li>
+                <li>Supports richer microtype: protrusion, tracking, wdth, hanging punctuation, endings.</li>
+                <li>Tracks width changes and font loading; includes CJK kinsoku and pure RTL handling.</li>
+                <li>No font-byte access or WASM bootstrap is required for the DOM API.</li>
+              </ul>
+            </div>
+            <div>
+              <h4>Costs & limits</h4>
+              <ul>
+                <li>Canvas/DOM calibration and correction make the implementation browser-sensitive.</li>
+                <li>Mixed bidi, vertical text, Thai/Lao, media, br, forms, and several inline layouts fall back.</li>
+                <li>Managed inline elements are clones; direct event listeners and old node references do not follow.</li>
+                <li>Content or computed-style changes require destroy plus a fresh scan.</li>
+                <li>Avoiding a first-paint reflow can mean render-blocking the enhancer.</li>
+              </ul>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div className="decision-grid">
+        <article>
+          <span>Use A</span>
+          <h3>Custom renderer or controlled font pipeline</h3>
+          <p>
+            Canvas, SVG, server output, export tools, or any system where line
+            records are more valuable than preserving arbitrary browser markup.
+          </p>
+        </article>
+        <article>
+          <span>Use B</span>
+          <h3>Long-form editorial HTML</h3>
+          <p>
+            Articles, essays, and documentation where links, emphasis, code,
+            accessibility, and graceful no-JS fallback are non-negotiable.
+          </p>
+        </article>
+        <article>
+          <span>Prototype first</span>
+          <h3>Mixed scripts or complex layout</h3>
+          <p>
+            Both have explicit boundaries. Test your exact fonts, scripts,
+            markup, resize behavior, copy behavior, and fallback path before
+            committing.
+          </p>
+        </article>
+      </div>
+    </section>
+  );
+}
+
+function MethodSection(): ReactNode {
+  return (
+    <section className="method-section" id="method" aria-labelledby="method-title">
+      <div className="section-heading">
+        <div>
+          <span className="section-number">05 / Method & sources</span>
+          <h2 id="method-title">What this comparison does—and does not—prove.</h2>
+        </div>
+        <p>
+          The live examples are reproducible product behavior, not a universal
+          ranking. A single paragraph and width can favor one breakpoint path;
+          production evaluation should sweep widths, fonts, scripts, and real
+          document structures.
+        </p>
+      </div>
+
+      <div className="method-grid">
+        <article>
+          <span>Controlled here</span>
+          <ul>
+            <li>Exact same self-hosted font URL and bytes</li>
+            <li>Same text, width, size, weight, line height, and language</li>
+            <li>Font loading completes before either engine runs</li>
+            <li>Core-only mode disables non-shared microtype</li>
+            <li>Visible metrics come from a common Range-based DOM reader</li>
+          </ul>
+        </article>
+        <article>
+          <span>Not a benchmark</span>
+          <ul>
+            <li>Local time is pure synchronous engine work</li>
+            <li>Justif time includes DOM scan, measure, and write</li>
+            <li>No warmup distribution or randomized engine order</li>
+            <li>No claim that lower space spread always means better type</li>
+            <li>Intentional protrusion is reported, not scored as failure</li>
+          </ul>
+        </article>
+        <article>
+          <span>Current environment</span>
+          <dl>
+            <div>
+              <dt>Browser</dt>
+              <dd>{typeof navigator === "undefined" ? "browser runtime" : navigator.userAgent}</dd>
+            </div>
+            <div>
+              <dt>Device pixel ratio</dt>
+              <dd>{typeof window === "undefined" ? "—" : window.devicePixelRatio}</dd>
+            </div>
+            <div>
+              <dt>Font source</dt>
+              <dd>Repository-bundled Google Fonts TTFs</dd>
+            </div>
+          </dl>
+        </article>
+      </div>
+
+      <div className="source-list">
+        <a href={LOCAL_REPO} target="_blank" rel="noreferrer">
+          <span>Source 01</span>
+          <strong>knuth-plass-wrap repository</strong>
+          <small>Rust/WASM engine, React renderer, tests, real fonts ↗</small>
+        </a>
+        <a href={JUSTIF_COMMIT} target="_blank" rel="noreferrer">
+          <span>Source 02</span>
+          <strong>Justif pinned source</strong>
+          <small>0.5.1-era implementation at 2210dcd ↗</small>
+        </a>
+        <a href={HN_THREAD} target="_blank" rel="noreferrer">
+          <span>Source 03</span>
+          <strong>Show HN discussion</strong>
+          <small>Launch context, author clarifications, user reports ↗</small>
+        </a>
+        <a href="https://justif.lyall.co/" target="_blank" rel="noreferrer">
+          <span>Source 04</span>
+          <strong>Justif’s own demo</strong>
+          <small>Browser comparison and full option surface ↗</small>
+        </a>
+      </div>
+
+      <p className="font-note">
+        Font binaries used here come from this repository’s Google Fonts
+        download set. See <a href="/fonts/OFL.txt">font licensing</a>{" "}
+        and the individual upstream family directories for copyright notices.
+      </p>
+    </section>
+  );
+}
+
+export default function App(): ReactNode {
+  return (
+    <div className="site-shell">
+      <header className="site-header">
+        <a className="wordmark" href="#top" aria-label="Type systems comparison home">
+          <span>KP</span>
+          <strong>Type systems / field report 01</strong>
+        </a>
+        <nav aria-label="Page sections">
+          <a href="#live-lab">Live lab</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#tradeoffs">Pros & cons</a>
+          <a href="#method">Method</a>
+        </nav>
+        <a className="source-button" href={LOCAL_REPO} target="_blank" rel="noreferrer">
+          View source <span aria-hidden="true">↗</span>
+        </a>
+      </header>
+
+      <main id="top">
+        <section className="hero" aria-labelledby="hero-title">
+          <div className="hero-copy">
+            <p className="eyebrow">
+              <span>Implementation comparison</span>
+              <span>23 July 2026</span>
+            </p>
+            <h1 id="hero-title">
+              Same paragraph.{" "}
+              <br />
+              <em>Two philosophies.</em>
+            </h1>
+            <p className="hero-deck">
+              A code-grounded comparison of <strong>knuth-plass-wrap</strong>{" "}
+              and the new <strong>Justif</strong> project—with both released
+              engines running side by side against the same real font files.
+            </p>
+            <div className="hero-actions">
+              <a href="#live-lab">
+                Run the comparison <span aria-hidden="true">↓</span>
+              </a>
+              <a href={HN_THREAD} target="_blank" rel="noreferrer">
+                Read the HN launch <span aria-hidden="true">↗</span>
+              </a>
+            </div>
+          </div>
+
+          <div className="hero-thesis">
+            <span className="hero-thesis-label">The short version</span>
+            <p>
+              Both optimize paragraph-wide line breaks. The local repo wants to
+              <strong> own font shaping and return lines</strong>. Justif wants
+              to <strong> preserve the browser paragraph and enhance it</strong>.
+            </p>
+            <div className="thesis-axis" aria-label="Architectural spectrum">
+              <div>
+                <span>A</span>
+                <strong>renderer</strong>
+                <small>font bytes in</small>
+              </div>
+              <i aria-hidden="true" />
+              <div>
+                <span>B</span>
+                <strong>enhancer</strong>
+                <small>styled DOM in</small>
+              </div>
+            </div>
+            <p className="hero-thesis-note">
+              The better choice is determined less by Knuth–Plass itself than
+              by which boundary your product must preserve.
+            </p>
+          </div>
+        </section>
+
+        <div className="release-strip" aria-label="Compared releases">
+          <div>
+            <span>A</span>
+            <strong>knuth-plass-wrap 2.0.0</strong>
+            <small>this working tree</small>
+          </div>
+          <div>
+            <span>B</span>
+            <strong>Justif 0.5.1</strong>
+            <small>released 23 July 2026</small>
+          </div>
+          <a href={JUSTIF_REPO} target="_blank" rel="noreferrer">
+            Both MIT licensed <span aria-hidden="true">↗</span>
+          </a>
+        </div>
+
+        <LiveLab />
+        <ArchitectureSection />
+        <ComparisonMatrix />
+        <TradeoffsSection />
+        <MethodSection />
+      </main>
+
+      <footer className="site-footer">
+        <div>
+          <span>KP</span>
+          <p>
+            Built from live source inspection and real browser output.
+            <br />
+            No screenshot stand-ins; no generic-font approximation.
+          </p>
+        </div>
+        <div>
+          <a href={LOCAL_REPO} target="_blank" rel="noreferrer">
+            Local source ↗
+          </a>
+          <a href={JUSTIF_REPO} target="_blank" rel="noreferrer">
+            Justif source ↗
+          </a>
+          <a href="#top">Back to top ↑</a>
+        </div>
+      </footer>
     </div>
   );
 }

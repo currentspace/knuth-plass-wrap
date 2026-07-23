@@ -206,6 +206,17 @@ export default defineConfig(
     },
   },
 
+  // ── Dedicated hooks: external-system synchronization ───────────────
+  // Components cannot reach for effects directly; hooks in this folder
+  // encapsulate DOM observers and third-party lifecycle APIs.
+  {
+    files: ["src/hooks/**/*.{ts,tsx}"],
+    rules: {
+      "no-restricted-imports": "off",
+      "no-restricted-syntax": "off",
+    },
+  },
+
   // ── Scripts: disable type-checked linting ────────────────────────────
   {
     files: ["scripts/**/*.{ts,mjs}"],
