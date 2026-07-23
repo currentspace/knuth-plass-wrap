@@ -10,7 +10,14 @@ import tseslint from "typescript-eslint";
 export default defineConfig(
   // ── Global ignores ───────────────────────────────────────────────────
   {
-    ignores: ["dist/**", "node_modules/**", "*.png", "screenshot*.png", "wasm/**"],
+    ignores: [
+      "dist/**",
+      "node_modules/**",
+      "vendor/**",
+      "*.png",
+      "screenshot*.png",
+      "wasm/**",
+    ],
   },
 
   // ── Base: ESLint recommended ─────────────────────────────────────────

@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       justif:
-        specifier: 0.5.1
-        version: 0.5.1
+        specifier: file:vendor/justif
+        version: file:vendor/justif
       wawoff2:
         specifier: ^2.0.1
         version: 2.0.1
@@ -1358,8 +1358,8 @@ packages:
     resolution: {integrity: sha512-ZZow9HBI5O6EPgSJLUb8n2NKgmVWTwCvHGwFuJlMjvLFqlGG6pjirPhtdsseaLZjSibD8eegzmYpUZwoIlj2cQ==}
     engines: {node: '>=4.0'}
 
-  justif@0.5.1:
-    resolution: {integrity: sha512-jMh336YM/iIPpYnuhXZ2zk/rVOe3wnuKkpF1ytDxNqU59TCjeq0gRo33nT1rtiBvI0mpfUXElLj7zzWduwQmiQ==}
+  justif@file:vendor/justif:
+    resolution: {directory: vendor/justif, type: directory}
 
   keyv@4.5.4:
     resolution: {integrity: sha512-oxVHkHR/EJf2CNXnWxRLW6mg7JyCCUcG0DtEGmL2ctUo1PNTin1PUil+r/+4r5MpVgC/fn1kjsx7mjSujKqIpw==}
@@ -3115,7 +3115,7 @@ snapshots:
       object.assign: 4.1.7
       object.values: 1.2.1
 
-  justif@0.5.1: {}
+  justif@file:vendor/justif: {}
 
   keyv@4.5.4:
     dependencies:

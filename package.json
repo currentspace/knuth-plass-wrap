@@ -118,7 +118,7 @@
     "vite": "^6.3.0"
   },
   "dependencies": {
-    "justif": "0.5.1",
+    "justif": "file:vendor/justif",
     "wawoff2": "^2.0.1"
   }
 }
