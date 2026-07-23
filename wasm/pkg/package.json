@@ -1,0 +1,15 @@
+{
+  "name": "kp-break-wasm",
+  "type": "module",
+  "version": "0.1.0",
+  "files": [
+    "kp_break_wasm_bg.wasm",
+    "kp_break_wasm.js",
+    "kp_break_wasm.d.ts"
+  ],
+  "main": "kp_break_wasm.js",
+  "types": "kp_break_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

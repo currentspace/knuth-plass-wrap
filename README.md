@@ -287,8 +287,8 @@ Requires `WebAssembly`, `FontFace` API, and `fetch`. Works in all modern browser
 pnpm install
 pnpm build:wasm    # Build WASM (requires Rust + wasm-pack)
 pnpm dev           # Start Vite dev server
-pnpm build         # Build library (WASM + ESM + CJS + types)
-pnpm build:demo    # Build demo app
+pnpm build         # Build the comparison/demo site
+pnpm build:package # Build library (WASM + ESM + CJS + types)
 pnpm lint          # Run ESLint
 pnpm test          # Run Rust tests
 ```

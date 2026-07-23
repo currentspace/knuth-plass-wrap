@@ -68,8 +68,9 @@
     "dev": "vite",
     "build:wasm": "cd wasm && wasm-pack build --target web --release",
     "build:lib": "vite build && vite build --mode umd && tsc -p tsconfig.build.json",
-    "build": "pnpm build:wasm && pnpm build:lib",
-    "build:demo": "vite build --mode demo",
+    "build": "vite build --mode demo",
+    "build:demo": "npm run build",
+    "build:package": "npm run build:wasm && npm run build:lib",
     "preview": "vite preview",
     "screenshot": "node --import tsx scripts/screenshot.ts",
     "generate:presets": "node --import tsx scripts/generate-preset-pngs.ts",
@@ -81,11 +82,11 @@
     "test:ssr": "node --import tsx scripts/test-ssr.ts",
     "test:e2e": "node --import tsx scripts/test-all-presets.ts",
     "test:e2e:pw": "playwright test",
-    "test:all": "pnpm build && pnpm lint && pnpm typecheck && pnpm test && pnpm test:hypher && pnpm test:harfrust && pnpm test:ssr && pnpm test:e2e && pnpm test:e2e:pw",
-    "release:check": "pnpm test:all && node scripts/publish-npm-release.mjs --dry-run",
+    "test:all": "npm run build:package && npm run lint && npm run typecheck && npm run test && npm run test:hypher && npm run test:harfrust && npm run test:ssr && npm run test:e2e && npm run test:e2e:pw",
+    "release:check": "npm run test:all && node scripts/publish-npm-release.mjs --dry-run",
     "release:publish:npm": "node scripts/publish-npm-release.mjs",
     "release:latest": "node scripts/release-latest.mjs",
-    "prepublishOnly": "pnpm build"
+    "prepublishOnly": "npm run build:package"
   },
   "peerDependencies": {
     "react": "^19.0.0"
