@@ -56,12 +56,13 @@
   --paper-deep: #e6dfd0;
   --rule: #c8c0b1;
   --rule-dark: #837b6e;
-  --muted: #6f756d;
+  --muted: #59635c;
   --local: #0c6b56;
   --local-soft: #d7e9e1;
   --justif: #b3472f;
   --justif-soft: #f0dcd4;
   --gold: #d4a648;
+  --focus: #684a00;
   --mono: "Lab DM Mono", "SFMono-Regular", Consolas, monospace;
   --serif: "Lab Literata", Georgia, serif;
   --sans: "Lab Source Sans 3", system-ui, sans-serif;
@@ -115,7 +116,7 @@ select:focus-visible,
 textarea:focus-visible,
 input:focus-visible,
 summary:focus-visible {
-  outline: 3px solid var(--gold);
+  outline: 3px solid var(--focus);
   outline-offset: 3px;
 }
 

@@ -118,7 +118,7 @@ export const COMPARISON_CASES: ComparisonCase[] = [
       "Microtypography works best when no single adjustment announces itself. Tiny changes to glyph width can reduce the pressure placed on word spaces, preserve a better breakpoint, and make a justified paragraph feel calmer without making the letters look mechanically stretched.",
     recommendedFont: "roboto-flex",
     recommendedWidth: 338,
-    signal: "Use Product features, then toggle back to Core only.",
+    signal: "Use Product features, then toggle back to Matched flex.",
   },
   {
     id: "inline",
@@ -187,4 +187,3 @@ export const COMPARISON_ROWS = [
     justif: "Editorial HTML that must retain normal browser semantics",
   },
 ] as const;
-

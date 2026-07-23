@@ -159,12 +159,6 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#039;");
 }
 
-function formatMs(value: number | null): string {
-  if (value === null) return "—";
-  if (value < 0.1) return "<0.1 ms";
-  return `${value.toFixed(value < 10 ? 1 : 0)} ms`;
-}
-
 function formatPx(value: number | null): string {
   return value === null ? "—" : `${value.toFixed(1)} px`;
 }
@@ -329,7 +323,14 @@ function JustifOutput({
         lang="en"
         aria-label={`Justif output in ${font.label}`}
       />
-      <span ref={statusRef} className="engine-status" data-state="busy">
+      <span
+        ref={statusRef}
+        className="engine-status"
+        data-state="busy"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
         <span aria-hidden="true" />
         <span data-status-label>enhancing</span>
       </span>
@@ -358,8 +359,7 @@ function MetricGrid({
     ["Hyphen breaks", String(metrics.hyphens)],
     ["Space spread", formatPx(metrics.gapSpread)],
     ["Last-line fill", formatPercent(metrics.lastLineFill)],
-    ["Microtype lines", String(metrics.microLines)],
-    [engine === "local" ? "WASM compute" : "DOM apply", formatMs(metrics.elapsedMs)],
+    ["Glyph-fit lines", String(metrics.microLines)],
   ];
 
   return (
@@ -428,12 +428,6 @@ function EngineCard({
 
       <MetricGrid metrics={metrics} engine={engine} />
 
-      <p className="metric-caveat">
-        {local
-          ? "Compute time covers the synchronous WASM layout call only."
-          : "Apply time includes this paragraph’s DOM scan, measurement, and initial write."}
-      </p>
-
       {richCase && (
         <div className="semantic-result">
           <span>{metrics.semanticNodes}</span>
@@ -469,8 +463,8 @@ function ProfileSwitch({
           aria-pressed={value === "controlled"}
           onClick={() => onChange("controlled")}
         >
-          <span>Core only</span>
-          <small>matched flex · no microtype</small>
+          <span>Matched flex</span>
+          <small>non-shared microtype off</small>
         </button>
         <button
           type="button"
@@ -564,12 +558,15 @@ function LiveLab(): ReactNode {
         </p>
       </div>
 
-      <div className="case-picker" role="list" aria-label="Comparison tests">
+      <div
+        className="case-picker"
+        role="group"
+        aria-label="Comparison tests"
+      >
         {COMPARISON_CASES.map((testCase) => (
           <button
             key={testCase.id}
             type="button"
-            role="listitem"
             aria-pressed={activeCase.id === testCase.id}
             onClick={() => activateCase(testCase)}
           >
@@ -681,12 +678,12 @@ function LiveLab(): ReactNode {
       <div className="profile-disclosure" data-profile={profile}>
         <strong>
           {profile === "controlled"
-            ? "Controlled profile"
+            ? "Matched-flex profile"
             : "Product-features profile"}
         </strong>
         <span>
           {profile === "controlled"
-            ? "Local Hz/similarity are off; Justif expansion, tracking, protrusion, hanging punctuation, and last-line floor are off. Space stretch/shrink is matched at +50%/−20%."
+            ? "Nominal word-space stretch/shrink is matched at +50%/−20%. Local Hz/similarity and Justif’s extra microtype are off; each engine still keeps its own passes, penalties, emergency behavior, and hyphenation implementation."
             : "knuth-plass-wrap enables similarity and ±2% wdth where the font supports it. Justif uses its defaults: wdth expansion, tracking, protrusion, hanging punctuation, and a one-third last-line target."}
         </span>
       </div>
@@ -740,10 +737,9 @@ function LiveLab(): ReactNode {
         <p>
           “Space spread” is the widest minus narrowest painted inter-word gap
           across non-final lines; lower can indicate a more even page color,
-          but it is not a universal quality score. “Microtype lines” counts
-          lines with measurable wdth, tracking, or word-spacing changes.
-          Single-run times describe different work and are deliberately not
-          ranked.
+          but it is not a universal quality score. “Glyph-fit lines” counts
+          lines with measurable wdth or tracking changes beyond ordinary
+          word-space justification.
         </p>
       </div>
     </section>
@@ -946,7 +942,7 @@ function TradeoffsSection(): ReactNode {
                 <li>No inline links, emphasis, fallback-font shaping, floats, or variable line measures.</li>
                 <li>The React renderer creates structural div boundaries per line.</li>
                 <li>writingMode is accepted but horizontal width is still the optimization axis.</li>
-                <li>Measurement/render drift remains possible; the repo demo carries a 10 px safety allowance.</li>
+                <li>The legacy KPHarfrustCard demo subtracts a 10 px safety allowance for measurement/render drift; this lab deliberately does not.</li>
               </ul>
             </div>
           </div>
@@ -1039,15 +1035,15 @@ function MethodSection(): ReactNode {
             <li>Exact same self-hosted font URL and bytes</li>
             <li>Same text, width, size, weight, line height, and language</li>
             <li>Font loading completes before either engine runs</li>
-            <li>Core-only mode disables non-shared microtype</li>
+            <li>Matched-flex mode disables non-shared microtype</li>
             <li>Visible metrics come from a common Range-based DOM reader</li>
           </ul>
         </article>
         <article>
           <span>Not a benchmark</span>
           <ul>
-            <li>Local time is pure synchronous engine work</li>
-            <li>Justif time includes DOM scan, measure, and write</li>
+            <li>No performance ranking or end-to-end benchmark</li>
+            <li>Engine work and DOM enhancement cover different scopes</li>
             <li>No warmup distribution or randomized engine order</li>
             <li>No claim that lower space spread always means better type</li>
             <li>Intentional protrusion is reported, not scored as failure</li>

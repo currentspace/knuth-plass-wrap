@@ -17,6 +17,9 @@ test.describe("comparison site smoke tests", () => {
     await waitForEngines(page);
     await expect(page.getByTestId("local-line")).toHaveCount(9);
     await expect(page.locator(".metric-grid")).toHaveCount(2);
+    await expect(
+      page.locator(".case-picker").getByRole("button"),
+    ).toHaveCount(6);
   });
 
   test("uses the repository-bundled Literata font on both outputs", async ({
