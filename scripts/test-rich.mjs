@@ -265,7 +265,12 @@ try {
             check(layout, lang + " " + JSON.stringify(settings) + " " + width + "px " + test.reason?.message);
             check(p.textContent === text && link === p.querySelector("a"), "Source preserved in " + lang);
             const first = p.querySelector("[data-kp-line-index]");
-            if (!settings?.hz) check(!first.style.fontFamily, "Keep authored font stack");
+            if (settings?.hz) {
+              check(first.style.textRendering.toLowerCase() === "geometricprecision",
+                "Use fractional advances for registered fonts");
+            } else {
+              check(!first.style.fontFamily && !first.style.textRendering, "Keep authored font stack and rendering");
+            }
             if (settings?.opticalMargin && (lang === "en" || lang === "ja")) {
               check(layout.lines[0].opticalStart > 0 && first.getBoundingClientRect().left < p.getBoundingClientRect().left, "Hanging quote");
             }

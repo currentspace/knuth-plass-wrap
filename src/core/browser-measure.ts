@@ -67,19 +67,32 @@ export function browserMeasurements(cache: Map<string, number>, optical: boolean
       const before = prior;
       prefix += unit.text;
       const total = request(face, prefix);
-      const gap = request(face, unit.gap ? " " : "");
       const marked = unit.opportunity === "hyphen" || unit.opportunity === "soft-hyphen";
       const markedWidth = request(face, marked ? prefix + "-" : "");
       const next = index + 1 < units.length ? units[index + 1] : undefined;
-      const suffix = marked && next?.style === unit.style ? next.text : "";
+      // A trailing space can kern with the preceding glyph. It belongs
+      // to this span, while the next word can start a new shaping run.
+      // Discard both the space and its kerning at a line break.
+      const suffix = marked && next?.style === unit.style && !next.leading && !unit.trailing
+        ? next.text : "";
       const after = request(face, suffix);
-      const joined = request(face, suffix ? prefix + suffix : "");
+      const pair = suffix ? prefix + suffix : "";
+      const joined = request(face, unit.gap ? prefix + " " : pair);
       const chars = optical ? Array.from(unit.text) : [];
       const first = request(face, chars[0] ?? "");
       const last = request(face, chars[chars.length - 1] ?? "");
       previous = unit.gap || unit.trailing || unit.opportunity === "unicode" ? -1 : unit.style;
       prior = total;
-      return () => [total() - before(), gap(), marked ? markedWidth() - total() : 0, suffix ? total() + after() - joined() : 0, first(), last()];
+      return () => {
+        const separate = total() + after();
+        return [
+          total() - before(),
+          unit.gap ? Math.max(0, joined() - separate) : 0,
+          marked ? markedWidth() - total() : 0,
+          marked && suffix ? separate - joined() : 0,
+          first(), last(),
+        ];
+      };
     });
 
     // Write all probes before the first layout read. Neither the authored

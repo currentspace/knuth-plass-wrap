@@ -51,9 +51,9 @@ Try changing the width and selecting part of the link.
    unselected spaces use `white-space: nowrap`. The browser fragments the
    original link. No algorithmic line break adds a text character or a
    `<br>`. The renderer reserves up to 1/60 CSS px per adjusted space,
-   capped at 0.25 px per line. On lines with optical edges or variable
-   widths it can reserve up to 0.45 px across spaces for axis and margin
-   rounding. It preserves the compression floor and the chosen breaks.
+   capped at 0.25 px per line. With optical edges, variable widths or
+   discretionary breaks, it can reserve up to 0.45 px across word spaces
+   to absorb rounding. It preserves the compression floor and the chosen breaks.
    Emergency wrapping is suspended while a fitted layout is active.
 5. Check the painted rectangles of every visible unit with a DOM Range.
    The line must occupy one row, advance below the previous row and match
@@ -89,14 +89,17 @@ browser’s computed [font stack](https://www.w3.org/TR/css-fonts-4/#font-matchi
 when you supply no files. Set `measurement: "browser"` to request that
 behavior explicitly. Probes preserve the language, direction, feature
 settings, weight, width, size and variation settings of the surrounding
-text. Measurements are cached by text and style across resizes and
-invalidated on font loads. CSS fallback can vary by device and the
+text. The gap measurement includes kerning between a word and its
+trailing space. Measurements are cached by text and style across resizes
+and invalidated on font loads. CSS fallback can vary by device and the
 browser does not report missing glyphs to this path. Use a font stack
 with coverage for the scripts you publish.
 
 Supplying `font` or `fonts` selects registered files by default. This
 mode uses the first available matching family in CSS order and shares
-the file between shaping and painting. Missing glyphs in that face
+the file between shaping and painting. File-backed text requests
+`text-rendering: geometricPrecision` so fractional glyph advances survive
+font hinting on Linux. Missing glyphs in that face
 trigger native wrapping. For repeatable headless layout use `layoutRuns`
 with the same files and explicit style values.
 

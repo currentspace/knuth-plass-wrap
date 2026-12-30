@@ -18,6 +18,7 @@ function createStyle(line: Line | HzLine, opsz: number, liga: boolean) {
     textAlignLast: justify ? "justify" : "auto",
     textIndent: "0",
     textTransform: "none",
+    textRendering: "geometricPrecision",
     fontKerning: "normal",
     fontOpticalSizing: "none",
     fontVariationSettings: axes.join(", ") || "normal",

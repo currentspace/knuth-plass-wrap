@@ -310,10 +310,14 @@ export function attachParagraph(
         margins.set(last, { start: last === first ? line.opticalStart : 0, end: line.opticalEnd });
       }
     }
-    // Account for axis quantization and rounding at optical edges.
-    // Spread the reserve over retained spaces only.
-    const reserves = layout.lines.map((line) => {
-      if ((!line.opticalStart && !line.opticalEnd && (!options.hz || browser)) || line.breakKind === "end" || line.breakKind === "hard") return 0;
+    // Rounding can accumulate at optical edges and across a split
+    // word, as well as at variable-axis coordinates. Spread the
+    // subpixel reserve over retained spaces only.
+    const reserves = layout.lines.map((line, index) => {
+      if (line.breakKind === "end" || line.breakKind === "hard") return 0;
+      const continuation = index > 0 && layout.breaks[index - 1].syntheticHyphen;
+      const fineAdjustments = browser ? options.hyphenate : options.hz;
+      if (!fineAdjustments && !continuation && !line.opticalStart && !line.opticalEnd) return 0;
       const gaps = layout.fragments.slice(line.start, line.end).filter((part) => part.gapWidth);
       return gaps.length ? Math.min(0.45 / gaps.length, 0.25) : 0;
     });
@@ -333,10 +337,10 @@ export function attachParagraph(
       // Fractional advances can round up at each inline boundary. Reserve
       // one layout subpixel per adjusted gap, at most 0.25px per line.
       // Keep the solver's full measure, break choices and compression floor.
-      const rounding = reserves[part.lineIndex] || Math.min(1 / 60, 0.25 / (line.end - line.start));
+      const rounding = Math.min(1 / 60, 0.25 / (line.end - line.start));
       const gap = part.gapWidth;
       const spacing = part.gapAdjustment === 0 ? 0 :
-        Math.max(part.minGapWidth - gap, part.gapAdjustment - rounding);
+        Math.max(part.minGapWidth - gap, part.gapAdjustment - (reserves[part.lineIndex] || rounding));
       // A TeX line with just one word can have no expandable glue.
       // Make its discarded separator occupy the remaining measure until
       // the browser wraps it, so a following short word cannot slip back.
@@ -363,6 +367,9 @@ export function attachParagraph(
         insetInlineStart: offset ? String(offset) + "px" : "",
         marginInlineEnd: end ? String(end) + "px" : "",
         fontFamily: face?.face.family ?? "",
+        // File shaping uses fractional advances. Hinted Linux glyphs can
+        // otherwise round to whole pixels, especially in monospace runs.
+        textRendering: browser ? "" : "geometricPrecision",
         fontKerning: browser ? "" : "normal",
         letterSpacing: line.tracking ? String(line.tracking) + "em" : "normal",
         fontOpticalSizing: browser ? "" : "none",
