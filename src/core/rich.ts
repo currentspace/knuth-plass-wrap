@@ -298,6 +298,14 @@ export function attachParagraph(
     }
     const leaves = displayParts(tree.leaves, layout);
     mutation?.takeRecords();
+    // WebKit can still split Hangul between adjacent nowrap spans.
+    // Suppress implicit CJK breaks, leaving the solver's explicit wbr
+    // markers and selected spaces available to the line breaker.
+    const wordBreak = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]/u.test(root.textContent)
+      ? "keep-all" : "normal";
+    for (const leaf of tree.leaves) {
+      if (leaf.parts) leaf.node.style.wordBreak = wordBreak;
+    }
     const margins = new Map<number, { start: number; end: number }>();
     if (options.opticalMargin) {
       for (const line of layout.lines) {
@@ -361,7 +369,7 @@ export function attachParagraph(
         // Native emergency breaks can otherwise split a selected word
         // before its hanging punctuation. Fallback restores authored CSS.
         overflowWrap: "normal",
-        wordBreak: "normal",
+        wordBreak,
         marginInlineStart: start ? String(-start) + "px" : "",
         position: offset ? "relative" : "",
         insetInlineStart: offset ? String(offset) + "px" : "",

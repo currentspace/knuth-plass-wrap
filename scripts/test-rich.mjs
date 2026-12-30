@@ -258,7 +258,8 @@ try {
           const test = enhanceRichParagraph(p, settings);
           await test.ready;
           const axes = new Set();
-          for (const width of [265, 320, 385, 420]) {
+          const widths = lang === "ko" ? [265, 294, 295, 296, 320, 385, 420] : [265, 320, 385, 420];
+          for (const width of widths) {
             p.style.width = width + "px";
             await test.refresh();
             const layout = test.layout;
