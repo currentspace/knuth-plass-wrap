@@ -277,7 +277,10 @@ lookup can fall back from a regional tag to its primary language.
 Registered rich runs let the shaper infer direction from the text.
 The web profile measures in 1/64 of a font unit and converts the summed
 advance to CSS pixels. Apple tracking uses 72 points per 96 CSS pixels.
-Retained spaces include kerning with both neighbors in the same style.
+Registered fonts include kerning with both neighbors of a retained space
+in the same shaping style. For CSS stacks the browser measures each
+space with its preceding text. The next span has independent word spacing
+and can start a separate shaping run.
 The TeX profile uses integer font units and independent interword glue
 to match LuaHBTeX. The profile is part of the measurement cache key.
 Incomplete shaping buffers are excluded from that cache.

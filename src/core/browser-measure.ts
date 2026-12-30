@@ -73,13 +73,14 @@ export function browserMeasurements(cache: Map<string, number>, optical: boolean
       const marked = unit.opportunity === "hyphen" || unit.opportunity === "soft-hyphen";
       const markedWidth = request(face, marked ? prefix + "-" : "");
       const next = index + 1 < units.length ? units[index + 1] : undefined;
-      // Include both neighbors when measuring retained glue, so a break
-      // discards the space and its kerning on both sides.
-      const suffix = (marked || unit.gap) && typeof next?.style === "number" && styles[next.style].font === faceId && !next.leading && !unit.trailing
+      // A retained space belongs to the preceding CSS span. The following
+      // span gets its own word-spacing, which can interrupt kerning (e.g.
+      // before "A" in Linux Chromium). Only join across a discretionary.
+      const suffix = marked && typeof next?.style === "number" && styles[next.style].font === faceId && !next.leading && !unit.trailing
         ? next.text : "";
       const after = request(face, suffix);
       const pair = suffix ? prefix + suffix : "";
-      const joined = request(face, unit.gap ? prefix + " " + suffix : pair);
+      const joined = request(face, unit.gap ? prefix + " " : pair);
       const chars = optical ? Array.from(unit.text) : [];
       const first = request(face, chars[0] ?? "");
       const last = request(face, chars[chars.length - 1] ?? "");
