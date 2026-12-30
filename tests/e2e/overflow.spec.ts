@@ -13,13 +13,15 @@ test("desktop fixtures stay within the comparison frame", async ({ page }) => {
         Math.max(
           0,
           ...lines.map(
-            (line) =>
-              (line as HTMLElement).scrollWidth -
-              (line as HTMLElement).clientWidth,
+            (line) => {
+              const range = document.createRange();
+              range.selectNodeContents(line);
+              return range.getBoundingClientRect().right - line.getBoundingClientRect().right;
+            },
           ),
         ),
     );
-    expect(worstOverflow).toBeLessThanOrEqual(6);
+    expect(worstOverflow).toBeLessThan(0.5);
   }
 });
 

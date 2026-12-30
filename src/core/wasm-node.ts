@@ -1,5 +1,5 @@
-import { init } from "./wasm";
-import { loadHyphenationData } from "./hyphenation";
+import { init } from "./wasm.js";
+import { dictionaryKey, loadHyphenationData } from "./hyphenation.js";
 
 /**
  * Initialize the WASM module for Node.js / SSR environments.
@@ -43,7 +43,7 @@ export async function initNode(
 
   const defaultPath = resolve(
     dirname(fileURLToPath(import.meta.url)),
-    "../wasm/kp_break_wasm_bg.wasm",
+    "./wasm/kp_break_wasm_bg.wasm",
   );
   const binary = readFileSync(wasmPath ?? defaultPath);
   await init(binary);
@@ -53,7 +53,8 @@ export async function initNode(
       options.hyphenationDir ??
       resolve(dirname(wasmPath ?? defaultPath), "hyphenation");
 
-    for (const lang of options.hyphenationLangs) {
+    for (const tag of options.hyphenationLangs) {
+      const lang = options.hyphenationDir === undefined ? dictionaryKey(tag) : tag;
       const triePath = resolve(hyphenDir, `${lang}.bin`);
       const trieData = readFileSync(triePath);
       loadHyphenationData(lang, trieData);

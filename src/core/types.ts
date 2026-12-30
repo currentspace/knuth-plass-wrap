@@ -1,5 +1,18 @@
 /** A single line of justified text produced by the layout engine. */
 export interface Line {
+  /** Advance of the fully shaped line at the chosen axes before justification. */
+  naturalWidth: number;
+  /** CSS word-spacing in px. Negative for compression, zero for native expansion. */
+  wordSpacing: number;
+  /** The line exceeds the measure even after allowed compression. */
+  overfull: boolean;
+  /** At least one shaped glyph was unavailable in the supplied font. */
+  missingGlyphs: boolean;
+  /** UTF-16 range in the original input, including discarded separators. */
+  sourceStart: number;
+  /** Exclusive end. A generated hyphen does not consume a source character. */
+  sourceEnd: number;
+  breakKind: "space" | "opportunity" | "hyphen" | "soft-hyphen" | "hard" | "end";
   /** Exact text to render for this line. */
   text: string;
   /** Text segments used by the layout engine, in visual order for this release. */
@@ -49,8 +62,8 @@ export interface LayoutOptions {
   ital?: number;
   /** Enable automatic hyphenation. Default: `false`. */
   hyphenate?: boolean;
-  /** ISO 639-1 language code for hyphenation (e.g. `"en"`, `"de"`, `"fr"`).
-   *  Also passed through for language-sensitive shaping. Default: `"en"`. */
+  /** Language tag for shaping and hyphenation (e.g. `"en-US"`, `"de"`).
+   *  Regional tags fall back to their primary language dictionary. Default: `"en"`. */
   lang?: string;
   /** Text direction metadata. Default: `"auto"`. */
   dir?: "auto" | "ltr" | "rtl";

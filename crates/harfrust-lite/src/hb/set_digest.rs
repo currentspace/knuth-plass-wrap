@@ -95,6 +95,16 @@ impl hb_set_digest_t {
                     self.add_range(range.start_glyph_id().into(), range.end_glyph_id().into());
                 }
             }
+            CoverageTable::Format3(table) => {
+                for glyph in table.glyph_array() {
+                    self.add(glyph.get().into());
+                }
+            }
+            CoverageTable::Format4(table) => {
+                for range in table.range_records() {
+                    self.add_range(range.start_glyph_id().into(), range.end_glyph_id().into());
+                }
+            }
         }
     }
 

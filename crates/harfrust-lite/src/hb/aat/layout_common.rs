@@ -11,7 +11,7 @@ use read_fonts::types::{FixedSize, GlyphId};
 
 pub const HB_BUFFER_SCRATCH_FLAG_AAT_HAS_DELETED: u32 = HB_BUFFER_SCRATCH_FLAG_SHAPER0;
 
-pub(crate) const START_OF_TEXT: u16 = 0;
+pub(crate) const START_OF_TEXT: i32 = 0;
 
 pub(crate) type ClassCache = MappingCache;
 

@@ -22,8 +22,9 @@ use read_fonts::{
         },
         layout::{
             ChainedSequenceContext, ChainedSequenceContextFormat1, ChainedSequenceContextFormat2,
-            ChainedSequenceContextFormat3, CoverageTable, Lookup, LookupFlag, SequenceContext,
-            SequenceContextFormat1, SequenceContextFormat2, SequenceContextFormat3,
+            ChainedSequenceContextFormat3, CoverageTable, Lookup, LookupFlag, SelectedLookupList,
+            SequenceContext, SequenceContextFormat1, SequenceContextFormat2,
+            SequenceContextFormat3,
         },
     },
     FontData, FontRead, Offset, ReadError,
@@ -36,6 +37,30 @@ pub struct LookupData<'a> {
     is_subst: bool,
     /// Data of the layout table.
     table_data: FontData<'a>,
+}
+
+// Subtable offsets in the cache are relative to the full GSUB/GPOS table.
+// Both lookup list formats resolve to a suffix of that table.
+fn lookup_offset<'a, T: FontRead<'a, Args = ()> + 'a>(
+    table: FontData<'a>,
+    list: SelectedLookupList<'a, T>,
+    index: u16,
+) -> Result<usize, ReadError> {
+    let index = usize::from(index);
+    let offset = match &list {
+        SelectedLookupList::Original(l) => {
+            l.lookup_offsets().get(index).map(|o| o.get().to_usize())
+        }
+        SelectedLookupList::Extended(l) => {
+            l.lookup_offsets().get(index).map(|o| o.get().to_usize())
+        }
+    }
+    .ok_or(ReadError::OutOfBounds)?;
+    table
+        .len()
+        .checked_sub(list.offset_data().len())
+        .and_then(|start| start.checked_add(offset))
+        .ok_or(ReadError::OutOfBounds)
 }
 
 pub trait LookupHost<'a> {
@@ -51,14 +76,7 @@ impl<'a> LookupHost<'a> for Gsub<'a> {
     }
 
     fn lookup_data(&self, index: u16) -> Result<LookupData<'a>, ReadError> {
-        let list = self.lookup_list()?;
-        let offset = list
-            .lookup_offsets()
-            .get(index as usize)
-            .ok_or(ReadError::OutOfBounds)?
-            .get()
-            .to_usize()
-            + self.lookup_list_offset().to_usize();
+        let offset = lookup_offset(self.offset_data(), self.lookup_list()?, index)?;
         Ok(LookupData {
             offset,
             is_subst: true,
@@ -75,14 +93,7 @@ impl<'a> LookupHost<'a> for Gpos<'a> {
     }
 
     fn lookup_data(&self, index: u16) -> Result<LookupData<'a>, ReadError> {
-        let list = self.lookup_list()?;
-        let offset = list
-            .lookup_offsets()
-            .get(index as usize)
-            .ok_or(ReadError::OutOfBounds)?
-            .get()
-            .to_usize()
-            + self.lookup_list_offset().to_usize();
+        let offset = lookup_offset(self.offset_data(), self.lookup_list()?, index)?;
         Ok(LookupData {
             offset,
             is_subst: false,
@@ -499,7 +510,9 @@ impl SubtableInfo {
             (SubtableExternalCache, u32, CoverageTable),
             [SubtableApplyFn; 2],
         ) = match (is_subst, lookup_type) {
+            // As before, skip extended-glyph subtables this 16-bit shaper cannot apply.
             (true, 1) => match SingleSubst::read(data).ok()? {
+                SingleSubst::Format3(_) | SingleSubst::Format4(_) => return None,
                 SingleSubst::Format1(s) => (
                     SubtableKind::SingleSubst1,
                     (maybe_external_cache(&s), s.cache_cost(), s.coverage().ok()?),
@@ -512,6 +525,7 @@ impl SubtableInfo {
                 ),
             },
             (false, 1) => match SinglePos::read(data).ok()? {
+                SinglePos::Format3(_) | SinglePos::Format4(_) => return None,
                 SinglePos::Format1(s) => (
                     SubtableKind::SinglePos1,
                     (maybe_external_cache(&s), s.cache_cost(), s.coverage().ok()?),
@@ -531,6 +545,7 @@ impl SubtableInfo {
                 [multiple_subst1, multiple_subst1_cached as _],
             ),
             (false, 2) => match PairPos::read(data).ok()? {
+                PairPos::Format3(_) | PairPos::Format4(_) => return None,
                 PairPos::Format1(s) => (
                     SubtableKind::PairPos1,
                     (maybe_external_cache(&s), s.cache_cost(), s.coverage().ok()?),
@@ -575,6 +590,9 @@ impl SubtableInfo {
                 [mark_base_pos1, mark_base_pos1_cached as _],
             ),
             (true, 5) | (false, 7) => match SequenceContext::read(data).ok()? {
+                SequenceContext::Format4(_)
+                | SequenceContext::Format5(_)
+                | SequenceContext::Format6(_) => return None,
                 SequenceContext::Format1(s) => (
                     SubtableKind::ContextFormat1,
                     (maybe_external_cache(&s), s.cache_cost(), s.coverage().ok()?),
@@ -607,6 +625,9 @@ impl SubtableInfo {
                 [mark_lig_pos1, mark_lig_pos1_cached as _],
             ),
             (true, 6) | (false, 8) => match ChainedSequenceContext::read(data).ok()? {
+                ChainedSequenceContext::Format4(_) | ChainedSequenceContext::Format5(_) => {
+                    return None
+                }
                 ChainedSequenceContext::Format1(s) => (
                     SubtableKind::ChainedContextFormat1,
                     (maybe_external_cache(&s), s.cache_cost(), s.coverage().ok()?),
@@ -690,4 +711,26 @@ fn cache_enter(ctx: &mut hb_ot_apply_context_t) -> bool {
 fn cache_leave(ctx: &mut hb_ot_apply_context_t) {
     ctx.new_syllables = None;
     ctx.buffer.deallocate_var(GlyphInfo::SYLLABLE_VAR);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use read_fonts::tables::layout::{LookupList, LookupList2};
+
+    #[test]
+    fn lookup_offsets_are_relative_to_the_layout_table() {
+        // Two bytes before a one-entry list, then the lookup itself.
+        let table = FontData::new(&[0, 0, 0, 1, 0, 4, 0, 0]);
+        let list = LookupList::<Lookup<()>>::read(table.split_off(2).unwrap()).unwrap();
+        assert_eq!(lookup_offset(table, list.clone().into(), 0).unwrap(), 6);
+        assert!(lookup_offset(table, list.into(), 1).is_err());
+
+        // A 32-bit lookup offset must survive conversion without truncation.
+        let mut bytes = alloc::vec![0; 65542];
+        bytes[2..8].copy_from_slice(&[0, 1, 0, 1, 0, 2]);
+        let table = FontData::new(&bytes);
+        let list = LookupList2::<Lookup<()>>::read(table.split_off(2).unwrap()).unwrap();
+        assert_eq!(lookup_offset(table, list.into(), 0).unwrap(), 65540);
+    }
 }

@@ -443,7 +443,7 @@ fn apply_state_machine_kerning<T, E, Driver: StateTableDriver<T, E>>(
 
             // 3
             (
-                if state < 64 {
+                if (0..64).contains(&state) {
                     (c.start_end_safe_to_break & (1 << state)) != 0
                 } else {
                     if let Ok(end_entry) = state_table.entry(state, u16::from(aat::class::END_OF_TEXT)) {

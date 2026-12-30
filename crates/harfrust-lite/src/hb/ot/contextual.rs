@@ -281,7 +281,7 @@ fn match_class<'a>(
     |&mut info, value| {
         class_def
             .as_ref()
-            .is_some_and(|class_def| class_def.get(info.as_glyph()) == value)
+            .is_some_and(|class_def| class_def.get(info.as_glyph()) == u32::from(value))
     }
 }
 
@@ -544,7 +544,7 @@ impl ToU16 for BigEndian<u16> {
     }
 }
 
-trait ContextRule<'a>: FontRead<'a> {
+trait ContextRule<'a>: FontRead<'a, Args = ()> {
     type Input: ToU16 + 'a;
 
     fn input(&self) -> &'a [Self::Input];

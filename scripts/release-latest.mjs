@@ -81,7 +81,7 @@ function getRepoSlug(repositoryUrl) {
 
 function extractChangelogNotes(version) {
   const changelogPath = join(ROOT_DIR, "CHANGELOG.md");
-  let contents = "";
+  let contents;
   try {
     contents = readFileSync(changelogPath, "utf8");
   } catch {
@@ -108,7 +108,8 @@ function npmDistTags(name) {
   const result = run("npm", ["view", name, "dist-tags", "--json"], {
     capture: true,
   });
-  return JSON.parse(result.stdout.trim());
+  const tags = JSON.parse(result.stdout.trim());
+  return Array.isArray(tags) ? tags[0] : tags;
 }
 
 function npmWhoAmI() {

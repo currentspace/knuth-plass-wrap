@@ -1,0 +1,59 @@
+// Exercise the public exports after bundling. Source imports and explicit
+// paths in test-ssr.ts cannot detect a misplaced WASM binary or broken chunk.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { compress } from "woff2-encoder";
+
+const require = createRequire(import.meta.url);
+const font = readFileSync(new URL("../wasm/tests/fixtures/DMMono-Regular.ttf", import.meta.url));
+const woff2 = Uint8Array.from(await compress(font)).buffer;
+const options = {
+  text: "Extraordinary accomplishments require considerable perseverance.",
+  fontSize: 16,
+  lineWidth: 140,
+  hyphenate: true,
+  lang: "en",
+};
+
+for (const [format, load] of [
+  ["ESM", (name) => import(name)],
+  ["CommonJS", require],
+]) {
+  const { initNode } = await load("knuth-plass-wrap/node");
+  const core = await load("knuth-plass-wrap/core");
+  const root = await load("knuth-plass-wrap");
+  await initNode(undefined, { hyphenationLangs: ["en", "de"] });
+  assert.ok(root.isReady());
+  assert.ok(core.hasHyphenationData("de"));
+  const lines = root.layoutParagraph(font, options);
+  assert.ok(lines.length > 1 && lines.at(-1).last);
+  assert.ok(lines.some((line) => line.text.endsWith("-")));
+  const decoded = await core.ensureRawFont(woff2);
+  assert.deepEqual(core.layoutParagraph(decoded, options), lines);
+  assert.deepEqual(core.layoutParagraph(font, { ...options, lang: "en-US" }), lines);
+  const layout = (text, lineWidth = 80) =>
+    core.layoutParagraph(font, { text, lineWidth, fontSize: 16 });
+  const source = "😀 Two  words\r\nNext\n\nLast";
+  const hard = layout(source, 66);
+  assert.deepEqual(hard.map((l) => l.breakKind), ["space", "hard", "hard", "hard", "end"]);
+  assert.deepEqual(hard.map((l) => source.slice(l.sourceStart, l.sourceEnd)),
+    ["😀 Two  ", "words\r\n", "Next\n", "\n", "Last"]);
+  assert.ok(hard[0].missingGlyphs);
+  assert.equal(layout("abc\u00addef")[0].text, "abcdef");
+  const soft = layout("abc\u00addef", 40);
+  assert.equal(soft[0].text, "abc-");
+  assert.equal(soft[0].breakKind, "soft-hyphen");
+  assert.equal(soft[1].sourceStart, 4);
+  assert.equal(layout("a\t  b   c")[0].text, "a b c");
+  assert.equal(layout("one\u00a0two three")[0].text, "one\u00a0two");
+  assert.ok(layout("oversized", 35)[0].overfull);
+  assert.deepEqual(layout("test", 0), []);
+  const handle = core.registerLayoutFont(font);
+  try {
+    assert.deepEqual(root.layoutParagraphWithFont(handle, options), lines);
+  } finally {
+    assert.ok(core.unregisterLayoutFont(handle));
+  }
+  console.log(`${format} package exports and default asset paths passed`);
+}

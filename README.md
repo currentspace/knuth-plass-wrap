@@ -2,12 +2,12 @@
 
 TeX-quality Knuth-Plass line breaking for the web, powered by HarfBuzz WASM.
 
-Produces optimally justified paragraphs by considering the entire text at once — the same algorithm TeX has used since 1981 — instead of the greedy line-at-a-time approach browsers use. Word measurement runs through HarfBuzz (via the [harfrust](https://github.com/nickkadutskyi/harfrust) Rust port) compiled to WebAssembly, so glyph widths match the browser's rendering with sub-pixel accuracy.
+Chooses line breaks across a whole paragraph using the algorithm behind TeX. Word measurement uses a [local fork of HarfRust](crates/harfrust-lite) compiled to WebAssembly. The default build targets horizontal text and omits specialized script shapers. Test your fonts and scripts in the browsers you support.
 
 ## Features
 
 - **Optimal line breaking** — Knuth-Plass dynamic programming minimises total paragraph demerits
-- **HarfBuzz-accurate measurement** — glyph shaping in WASM matches browser rendering
+- **Font measurement** — shapes glyphs in WASM using your font bytes
 - **Unicode-aware breaks** — ICU4X/UAX #14 line break opportunities for multilingual text
 - **Hyphenation** — automatic hyphenation (17 languages) via language-specific tries
 - **Hz justification** — micro-adjusts the font's `wdth` axis per-line for tighter composition
@@ -17,6 +17,7 @@ Produces optimally justified paragraphs by considering the entire text at once �
 - **Vanilla JS** — `init()` + `layoutParagraph()` works without React
 - **Tree-shakeable** — core APIs at the root / `knuth-plass-wrap/core`, React at `knuth-plass-wrap/react`
 - **Reusable font handles** — register a font once for repeated layout calls
+- **WOFF2** — the React component decodes compressed `fontUrl` responses on demand. For binary inputs, call `await ensureRawFont(arrayBuffer)` before layout.
 
 ## Installation
 
@@ -27,6 +28,47 @@ pnpm add knuth-plass-wrap
 ```
 
 ## Quick Start
+
+### Enhance an existing paragraph
+
+Keep the original text in the page so it remains readable while the font
+and WASM load. This API is available in the local build. Install a tarball
+from `pnpm build:package` followed by `npm pack` to try it before release.
+
+```html
+<p id="intro" lang="en-US" style="font: 18px/1.55 serif; max-width: 36em; overflow-wrap: anywhere">
+  A good measure makes it easier to follow a line of text and find the start
+  of the next one. Changing the width of this column will recompose the paragraph.
+</p>
+```
+
+```js
+import { enhanceParagraph } from "knuth-plass-wrap";
+
+const paragraph = enhanceParagraph(document.querySelector("#intro"), {
+  font: "/fonts/Literata.woff2",
+  hyphenate: true,
+});
+await paragraph.ready;
+console.log(paragraph.status, paragraph.reason);
+
+// Call paragraph.refresh() after changing typography without changing width.
+// Call paragraph.destroy() when the view unmounts.
+```
+
+The adapter reads the content width, font size, weight and language. It
+observes width changes, shares the loaded face and WASM handle among active
+paragraphs, and restores the original nodes on teardown. Use the same font
+URL across paragraphs. A supplied `ArrayBuffer` also works. With no bundler,
+serve the complete `dist/` directory and import from `/dist/core.js`.
+
+Use plain horizontal, left-to-right text in a block with normal spacing
+and `white-space: normal` or `pre-line`. The adapter leaves inline markup,
+editable content, unsupported scripts, missing glyphs and unfit lines in
+native layout. The browser also keeps native text if a font or dictionary
+fails to load. Copying a selection within one enhanced paragraph preserves
+the source text and removes generated hyphens. See the
+[browser findings and scope](docs/BROWSER_RENDERING.md).
 
 ### React Component
 
@@ -41,14 +83,17 @@ function Article() {
         text="The problem of breaking a paragraph into lines of approximately equal length has been important since the invention of movable type."
         fontUrl="/fonts/Literata[opsz,wght].ttf"
         fontSize={17}
-        lineWidth={400}
+        hyphenate
       />
     </Suspense>
   );
 }
 ```
 
-The component suspends while the WASM module and font binary load, then renders justified lines as plain `<div>` elements with `text-align: justify`.
+The component suspends while the WASM module and font load. Omit `lineWidth`
+to follow the container or pass a fixed width in CSS pixels. It renders a
+div per line, uses the engine's compression and lets CSS expand shorter
+lines. Use the paragraph adapter for source-preserving copy.
 
 ### Headless Hook
 
@@ -125,7 +170,7 @@ Lay out a paragraph. The entire pipeline — measurement, tokenisation, hyphenat
 | `opsz` | `number` | `fontSize` | Optical sizing axis value (0 = disabled) |
 | `ital` | `number` | `0` | Italic/slant axis (e.g. 12 for 12° slant) |
 | `hyphenate` | `boolean` | `false` | Automatic hyphenation |
-| `lang` | `string` | `"en"` | BCP 47 / ISO language metadata for hyphenation and shaping |
+| `lang` | `string` | `"en"` | Shaping language. Hyphenation checks an installed exact key and then the primary language, such as `en` for `en-US` |
 | `dir` | `"auto" \| "ltr" \| "rtl"` | `"auto"` | Text direction metadata |
 | `writingMode` | `"horizontal-tb" \| "vertical-rl" \| "vertical-lr"` | `"horizontal-tb"` | Writing-mode metadata. Optimization is currently horizontal-width based |
 | `similarityDemerits` | `number` | `2000` | Penalty for adjacent lines with different tightness (0 = disabled) |
@@ -133,7 +178,7 @@ Lay out a paragraph. The entire pipeline — measurement, tokenisation, hyphenat
 
 ### `registerLayoutFont(fontData): number`
 
-Register font bytes once in the WASM engine and reuse the returned handle for repeated layouts. This avoids reparsing the same font and lets the shaping cache persist across calls.
+Register font bytes once in the WASM engine and reuse the returned handle for repeated layouts. This avoids copying font bytes into WASM on every call and lets the shaping cache persist across calls. Unregister the handle when you finish using the font.
 
 ```ts
 import {
@@ -165,7 +210,7 @@ Must be wrapped in a `<Suspense>` boundary.
 |------|------|---------|-------------|
 | `text` | `string` | required | Paragraph text |
 | `fontSize` | `number` | required | Font size in CSS px |
-| `lineWidth` | `number` | required | Target line width in CSS px |
+| `lineWidth` | `number` | container width | Target line width in CSS px |
 | `fontData` | `ArrayBuffer` | — | Raw TTF/OTF font binary |
 | `fontUrl` | `string` | — | URL to font file (fetched and cached) |
 | `fontDataMap` | `Record<number, ArrayBuffer>` | — | Weight-keyed binaries for static font families |
@@ -185,7 +230,7 @@ Must be wrapped in a `<Suspense>` boundary.
 | `hz` | `{ min, max }` | — | Hz justification `wdth` range |
 | `className` | `string` | — | Container CSS class |
 | `style` | `CSSProperties` | — | Container inline styles |
-| `fallback` | `ReactNode` | — | Content shown while loading |
+| `fallback` | `ReactNode` | — | Replacement for unavailable layout. Use Suspense for resource loading |
 
 ### `useKnuthPlassWrap(options): { lines, isLoading }`
 
@@ -238,6 +283,13 @@ interface Line {
   widths: number[];     // Per-segment widths in px
   boxW: number;         // Total segment width (excluding inter-segment glue)
   spaceWidth: number;   // Natural inter-word space width
+  naturalWidth: number; // Whole line shaped at its final axes
+  wordSpacing: number;  // CSS px, zero or negative
+  missingGlyphs: boolean;
+  overfull: boolean;
+  sourceStart: number;  // UTF-16 offsets include discarded separators
+  sourceEnd: number;    // Exclusive
+  breakKind: "space" | "opportunity" | "hyphen" | "soft-hyphen" | "hard" | "end";
   last: boolean;        // True for the last line (left-aligned)
 }
 
@@ -245,6 +297,12 @@ interface HzLine extends Line {
   wdth: number;         // CSS font-variation-settings 'wdth' value (100 = normal)
 }
 ```
+
+For a custom DOM renderer, use `Object.assign(element.style, lineStyle(line, opsz, liga))`
+from the core entry point. Set the same font face, size, weight and target
+width used for shaping. The headless APIs preserve mandatory breaks and
+collapse ordinary horizontal whitespace. A hard break ends justification
+even when more lines follow. The final line alone has `last: true`.
 
 ## Hz Justification
 
@@ -262,7 +320,7 @@ When the font supports a `wdth` variation axis, Hz justification micro-adjusts t
 
 ## Browser Support
 
-Requires `WebAssembly`, `FontFace` API, and `fetch`. Works in all modern browsers (Chrome 57+, Firefox 52+, Safari 11+, Edge 79+).
+The browser package uses modern JavaScript modules, `WebAssembly` and `fetch`. Scoped font registration also requires the `FontFace` API. The React entry point requires React 19.
 
 ## CDN Usage
 
@@ -283,15 +341,32 @@ Requires `WebAssembly`, `FontFace` API, and `fetch`. Works in all modern browser
 
 ## Development
 
+CI uses Node.js 26, the pnpm version in `package.json`, stable Rust with
+`wasm32-unknown-unknown`, and wasm-pack 0.15.2. The demo pins Justif as a
+development dependency. The library has no runtime dependency on Justif.
+The package includes a lazy WOFF2 decoder and its license in `dist/wasm/`.
+Keep that directory alongside the JS modules when self-hosting.
+
 ```bash
-pnpm install
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack --version 0.15.2 --locked
+pnpm install --frozen-lockfile
 pnpm build:wasm    # Build WASM (requires Rust + wasm-pack)
 pnpm dev           # Start Vite dev server
 pnpm build         # Build the comparison/demo site
+pnpm exec playwright install chromium firefox webkit
+KP_TEST_PREVIEW=1 pnpm test:e2e:pw  # Check the built site and its WASM assets
 pnpm build:package # Build library (WASM + ESM + CJS + types)
+pnpm test:package  # Exercise built ESM and CommonJS exports
+pnpm test:consumer # Bundle a React app and verify rendered lines in Chromium
+pnpm test:metrics  # Check advances and source ranges across all fixture fonts
+pnpm test:browser --all # Verify website rendering in Chromium, Firefox and WebKit
 pnpm lint          # Run ESLint
 pnpm test          # Run Rust tests
 ```
+
+The demo and library builds each replace `dist/`. Run the matching tests
+before switching builds.
 
 ## License
 

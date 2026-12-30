@@ -1,8 +1,10 @@
 import { use, useMemo, useDeferredValue } from "react";
-import type { Line, HzLine, LayoutOptions } from "../core/types";
-import { init, layoutParagraph } from "../core/wasm";
-import { SIMILAR_DEM } from "../core/constants";
-import { loadHyphenationLangs } from "../core/hyphenation";
+import type { Line, HzLine, LayoutOptions } from "../core/types.js";
+import { init } from "../core/wasm.js";
+import { layoutWithSharedFont } from "../core/font-pool.js";
+import { useLayoutFont } from "../hooks/useLayoutFont.js";
+import { SIMILAR_DEM } from "../core/constants.js";
+import { loadHyphenationLangs } from "../core/hyphenation.js";
 
 let _initPromise: Promise<void> | null = null;
 function ensureWasmInit(): Promise<void> {
@@ -43,8 +45,8 @@ export interface UseKnuthPlassWrapOptions {
   opsz?: number;
   /** Enable automatic hyphenation. Default: `false`. */
   hyphenate?: boolean;
-  /** ISO 639-1 language code for hyphenation (e.g. `"en"`, `"de"`, `"fr"`).
-   *  Also passed through for language-sensitive shaping. Default: `"en"`. */
+  /** Language tag for shaping and hyphenation (e.g. `"en-US"`, `"de"`).
+   *  Regional tags fall back to their primary language dictionary. Default: `"en"`. */
   lang?: string;
   /** Text direction metadata. Default: `"auto"`. */
   dir?: "auto" | "ltr" | "rtl";
@@ -99,6 +101,7 @@ export function useKnuthPlassWrap(
   use(ensureWasmInit());
   if (hyphenate) use(ensureHyphenationData(lang));
 
+  useLayoutFont(fontData);
   const deferredLineWidth = useDeferredValue(lineWidth);
   const effectiveOpsz = opsz ?? fontSize;
 
@@ -120,7 +123,7 @@ export function useKnuthPlassWrap(
       similarityDemerits: similarity ? SIMILAR_DEM : 0,
       hz,
     };
-    return layoutParagraph(fontData, layoutOptions);
+    return layoutWithSharedFont(fontData, layoutOptions);
   }, [
     fontData,
     text,

@@ -103,7 +103,9 @@ function npmViewJson(spec, field) {
 
   if (result.status === 0) {
     const text = result.stdout.trim();
-    return text.length > 0 ? JSON.parse(text) : null;
+    const value = text.length > 0 ? JSON.parse(text) : null;
+    // npm 12 wraps even a single package's field in an array.
+    return Array.isArray(value) ? value[0] ?? null : value;
   }
 
   if (/E404|404 Not Found/u.test(result.stderr)) {
@@ -124,20 +126,21 @@ function assertVersionNotPublished(name, version) {
 
 function buildPackage() {
   console.log("Building dist/ and WASM output for publish");
-  run("pnpm", ["build"]);
+  run("pnpm", ["build:package"]);
 }
 
-function packMetadata(directory) {
+function packMetadata(directory, name) {
   const result = run("npm", ["pack", "--dry-run", "--json"], {
     cwd: directory,
     capture: true,
   });
   const parsed = JSON.parse(result.stdout.trim());
-  return Array.isArray(parsed) ? parsed[0] : parsed;
+  // npm 12 keys pack results by package name. Older CLIs returned an array.
+  return Array.isArray(parsed) ? parsed[0] : parsed[name] ?? parsed;
 }
 
-function packagedFiles(directory) {
-  const metadata = packMetadata(directory);
+function packagedFiles(directory, name) {
+  const metadata = packMetadata(directory, name);
   if (!Array.isArray(metadata.files)) {
     throw new Error(`Could not determine packed files for ${directory}`);
   }
@@ -149,7 +152,7 @@ function packagedFiles(directory) {
 }
 
 function assertPackageLayout(manifest) {
-  const files = packagedFiles(ROOT_DIR);
+  const files = packagedFiles(ROOT_DIR, manifest.name);
   const requiredFiles = [
     "LICENSE",
     "README.md",
@@ -169,6 +172,8 @@ function assertPackageLayout(manifest) {
     "dist/wasm/kp_break_wasm.js",
     "dist/wasm/kp_break_wasm.d.ts",
     "dist/wasm/kp_break_wasm_bg.wasm",
+    "dist/wasm/woff2-decompress.js",
+    "dist/wasm/woff2-LICENSE.txt",
     "dist/wasm/hyphenation/en.bin",
     "dist/wasm/hyphenation/de.bin",
   ];

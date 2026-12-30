@@ -1,8 +1,8 @@
-export { KnuthPlassWrap } from "./KnuthPlassWrap";
-export type { KnuthPlassWrapProps } from "./KnuthPlassWrap";
+export { KnuthPlassWrap } from "./KnuthPlassWrap.js";
+export type { KnuthPlassWrapProps } from "./KnuthPlassWrap.js";
 
-export { useKnuthPlassWrap } from "./useKnuthPlassWrap";
+export { useKnuthPlassWrap } from "./useKnuthPlassWrap.js";
 export type {
   UseKnuthPlassWrapOptions,
   UseKnuthPlassWrapResult,
-} from "./useKnuthPlassWrap";
+} from "./useKnuthPlassWrap.js";

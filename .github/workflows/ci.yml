@@ -11,39 +11,37 @@ jobs:
     name: Rust tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
+      - run: cargo test --locked
         working-directory: wasm
-      - run: cargo test
+      - run: cargo test --locked
         working-directory: crates/hypher-dynamic
       - name: Check harfrust-lite (no shapers)
         run: cargo check --no-default-features --features std
         working-directory: crates/harfrust-lite
-      - name: Check harfrust-lite (all features)
-        run: cargo check --all-features
+      - name: Test harfrust-lite (all features)
+        run: cargo test --all-features
         working-directory: crates/harfrust-lite
 
   build:
     name: Build & Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        run: cargo install wasm-pack --version 0.15.2 --locked
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -53,22 +51,35 @@ jobs:
         run: |
           SIZE=$(stat -c%s dist/wasm/kp_break_wasm_bg.wasm)
           GZIP_SIZE=$(gzip -c dist/wasm/kp_break_wasm_bg.wasm | wc -c)
-          echo "### WASM binary size" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Metric | Size |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|--------|------|" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Raw | ${SIZE} bytes ($((SIZE / 1024)) KB) |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Gzipped | ${GZIP_SIZE} bytes ($((GZIP_SIZE / 1024)) KB) |" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### WASM binary size"
+            echo "| Metric | Size |"
+            echo "|--------|------|"
+            echo "| Raw | ${SIZE} bytes ($((SIZE / 1024)) KB) |"
+            echo "| Gzipped | ${GZIP_SIZE} bytes ($((GZIP_SIZE / 1024)) KB) |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify hyphenation data in dist
         run: |
           test -f dist/wasm/hyphenation/en.bin || { echo "FAIL: en.bin missing"; exit 1; }
           test -f dist/wasm/hyphenation/de.bin || { echo "FAIL: de.bin missing"; exit 1; }
-          LANG_COUNT=$(ls dist/wasm/hyphenation/*.bin | wc -l)
+          LANG_COUNT=$(find dist/wasm/hyphenation -name '*.bin' -type f | wc -l)
           echo "Found $LANG_COUNT hyphenation data files"
           test "$LANG_COUNT" -eq 17 || { echo "FAIL: expected 17 .bin files, got $LANG_COUNT"; exit 1; }
 
+      - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test:ssr
+      - run: pnpm test:package
+      - run: pnpm test:metrics
+      - run: pnpm exec playwright install --with-deps --only-shell chromium firefox webkit
+      - run: pnpm test:consumer
+      - run: pnpm test:browser --all
+      - run: pnpm build:demo
+      - name: Test the production demo
+        run: pnpm test:e2e:pw
+        env:
+          KP_TEST_PREVIEW: "1"
 
   deploy:
     name: Deploy demo to Cloudflare Pages
@@ -79,22 +90,20 @@ jobs:
       contents: read
       deployments: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        run: cargo install wasm-pack --version 0.15.2 --locked
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -102,8 +111,8 @@ jobs:
       - run: pnpm build:demo
 
       - name: Deploy to Cloudflare Pages
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=knuth-plass-wrap
+          command: pages deploy dist/client --project-name=knuth-plass-wrap

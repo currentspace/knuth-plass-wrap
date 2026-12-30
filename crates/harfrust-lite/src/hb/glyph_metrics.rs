@@ -100,10 +100,7 @@ impl<'a> GlyphMetrics<'a> {
         };
         if !coords.is_empty() {
             if let Some(hvar) = self.hvar.as_ref() {
-                advance += hvar
-                    .advance_width_delta(gid, coords)
-                    .unwrap_or_default()
-                    .to_i32();
+                advance += hvar.advance_delta(gid, coords).unwrap_or_default().to_i32();
             } else if let Some(deltas) = self.phantom_deltas(gid, coords) {
                 advance += deltas[1].x.to_i32() - deltas[0].x.to_i32();
             }
@@ -125,7 +122,7 @@ impl<'a> GlyphMetrics<'a> {
             if let Some(hvar) = self.hvar.as_ref() {
                 for (info, pos) in buf.info.iter().zip(buf.pos.iter_mut()) {
                     pos.x_advance += hvar
-                        .advance_width_delta(info.as_glyph(), coords)
+                        .advance_delta(info.as_glyph(), coords)
                         .unwrap_or_default()
                         .to_i32();
                 }
@@ -170,10 +167,7 @@ impl<'a> GlyphMetrics<'a> {
         };
         if !coords.is_empty() {
             if let Some(vvar) = self.vvar.as_ref() {
-                advance += vvar
-                    .advance_height_delta(gid, coords)
-                    .unwrap_or_default()
-                    .to_i32();
+                advance += vvar.advance_delta(gid, coords).unwrap_or_default().to_i32();
             } else if let Some(deltas) = self.phantom_deltas(gid, coords) {
                 advance += deltas[3].y.to_i32() - deltas[2].y.to_i32();
             }
@@ -204,7 +198,10 @@ impl<'a> GlyphMetrics<'a> {
             let mut origin = vorg.vertical_origin_y(gid) as i32;
             if !coords.is_empty() {
                 if let Some(vvar) = self.vvar.as_ref() {
-                    origin += vvar.v_org_delta(gid, coords).unwrap_or_default().to_i32();
+                    origin += vvar
+                        .v_origin_y_delta(gid, coords)
+                        .unwrap_or_default()
+                        .to_i32();
                 }
             }
             origin
@@ -221,7 +218,10 @@ impl<'a> GlyphMetrics<'a> {
                     if let Some(vvar) = self.vvar.as_ref() {
                         origin = Some(
                             origin.unwrap()
-                                + vvar.v_org_delta(gid, coords).unwrap_or_default().to_i32(),
+                                + vvar
+                                    .v_origin_y_delta(gid, coords)
+                                    .unwrap_or_default()
+                                    .to_i32(),
                         );
                     }
                 }
@@ -283,6 +283,5 @@ impl<'a> GlyphMetrics<'a> {
         let glyf = self.glyf.as_ref()?;
         let gvar = glyf.gvar.as_ref()?;
         gvar.phantom_point_deltas(&glyf.glyf, &glyf.loca, coords, gid)
-            .ok()?
     }
 }

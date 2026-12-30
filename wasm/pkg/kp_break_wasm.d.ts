@@ -8,13 +8,13 @@ export function has_hyphenation_data(lang: string): boolean;
 
 export function init_panic_hook(): void;
 
-export function kp_break_pass(types: Uint8Array, w: Float64Array, y: Float64Array, z: Float64Array, p: Float64Array, f: Uint8Array, hy: Float64Array, hz: Float64Array, target_width: number, sim_dem: number, extra_stretch: number, extra_shrink: number): Uint32Array;
+export function kp_break_pass(types: Uint8Array | number[], w: Float64Array | number[], y: Float64Array | number[], z: Float64Array | number[], p: Float64Array | number[], f: Uint8Array | number[], hy: Float64Array | number[], hz: Float64Array | number[], target_width: number, sim_dem: number, extra_stretch: number, extra_shrink: number): Uint32Array;
 
 /**
  * Unified pipeline: text + font bytes in, Line[] out.
  * One WASM call replaces measure -> tokenise -> break -> build.
  */
-export function layout_paragraph(font_data: Uint8Array, font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number): any;
+export function layout_paragraph(font_data: Uint8Array | number[], font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number): any;
 
 export function layout_paragraph_for_font(font_handle: number, font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number): any;
 
@@ -22,7 +22,7 @@ export function layout_paragraph_for_font(font_handle: number, font_size_px: num
  * Load hyphenation trie data for a language. Must be called before
  * `layout_paragraph` with `hyphenate=true` for that language.
  */
-export function load_hyphenation_data(lang: string, data: Uint8Array): void;
+export function load_hyphenation_data(lang: string, data: Uint8Array | number[]): void;
 
 /**
  * Measure a single word using harfrust. Useful for validation/debugging.
@@ -30,9 +30,9 @@ export function load_hyphenation_data(lang: string, data: Uint8Array): void;
  * `wdth` controls the font-width variation axis (default 100.0 = normal).
  * Pass a value != 100.0 to measure at a different width (e.g. 85.0 for compressed).
  */
-export function measure_word_width(font_data: Uint8Array, font_size_px: number, text: string, liga: boolean, font_weight: number, opsz: number, ital: number, wdth: number): number;
+export function measure_word_width(font_data: Uint8Array | number[], font_size_px: number, text: string, liga: boolean, font_weight: number, opsz: number, ital: number, wdth: number): number;
 
-export function register_layout_font(font_data: Uint8Array): number;
+export function register_layout_font(font_data: Uint8Array | number[]): number;
 
 export function unregister_layout_font(handle: number): boolean;
 
@@ -44,18 +44,18 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly has_hyphenation_data: (a: number, b: number) => number;
     readonly init_panic_hook: () => void;
-    readonly kp_break_pass: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number) => void;
-    readonly layout_paragraph: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => number;
-    readonly layout_paragraph_for_font: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => number;
+    readonly kp_break_pass: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number];
+    readonly layout_paragraph: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => any;
+    readonly layout_paragraph_for_font: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => any;
     readonly load_hyphenation_data: (a: number, b: number, c: number, d: number) => void;
     readonly measure_word_width: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => number;
     readonly register_layout_font: (a: number, b: number) => number;
     readonly unregister_layout_font: (a: number) => number;
-    readonly wasm_build_id: (a: number) => void;
-    readonly __wbindgen_export: (a: number, b: number) => number;
-    readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
+    readonly wasm_build_id: () => [number, number];
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_start: () => void;
 }
 

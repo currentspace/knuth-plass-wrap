@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>React package test</title></head>
+  <body>
+    <main></main>
+    <script type="module">
+      import { createElement, Suspense } from "react";
+      import { createRoot } from "react-dom/client";
+      import { init, loadHyphenationLangs } from "knuth-plass-wrap/core";
+      import { KnuthPlassWrap } from "knuth-plass-wrap/react";
+      import fontUrl from "../../wasm/tests/fixtures/DMMono-Regular.ttf?url";
+
+      await init();
+      // A failed request to a custom URL must allow retry from the package.
+      try {
+        await loadHyphenationLangs(["en"], { baseUrl: "/missing" });
+        throw new Error("Accepted an HTML page as a dictionary");
+      } catch (error) {
+        if (!error.message.includes("received HTML")) throw error;
+      }
+      const fontData = await fetch(fontUrl).then((response) => response.arrayBuffer());
+      const props = {
+        text: "Extraordinary accomplishments require extraordinary dedication.",
+        fontSize: 16,
+        lineWidth: 140,
+        hyphenate: true,
+      };
+      createRoot(document.querySelector("main")).render(
+        createElement(Suspense, { fallback: "Loading" },
+          createElement(KnuthPlassWrap, { ...props, className: "single", fontData }),
+          createElement(KnuthPlassWrap, { ...props, className: "map", fontDataMap: { 400: fontData } }),
+          createElement(KnuthPlassWrap, { ...props, className: "compressed", fontUrl: "/font.woff2" }),
+          createElement(KnuthPlassWrap, {
+            ...props, fontData, className: "responsive", lang: "en-US", lineWidth: undefined,
+            style: { width: "140px", padding: "0 12px" },
+          }),
+        ),
+      );
+    </script>
+  </body>
+</html>

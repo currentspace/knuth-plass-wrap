@@ -5,7 +5,6 @@ import {
 } from "react";
 import {
   justify,
-  type JustifyController,
   type JustifyOptions,
 } from "justif";
 import { hyphenateEnUS } from "justif/hyphenate/en-us";
@@ -98,7 +97,7 @@ export function useJustifParagraph({
         : sharedOptions;
 
     const started = performance.now();
-    const controller: JustifyController = justify(element, options);
+    const controller = justify(element, options);
     elapsedMs = performance.now() - started;
     writeStatus(
       statusRef.current,

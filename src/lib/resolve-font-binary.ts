@@ -10,7 +10,7 @@ const _isBrowser =
   typeof document !== "undefined" && typeof FontFace !== "undefined";
 
 let _counter = 0;
-const _cache = new Map<ArrayBuffer, { name: string; ready: Promise<void> }>();
+const _cache = new WeakMap<ArrayBuffer, { name: string; ready: Promise<void> }>();
 
 /**
  * Register a font binary as an @font-face with a unique scoped family name.

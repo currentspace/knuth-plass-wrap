@@ -10,14 +10,17 @@ export function isWoff2(data: ArrayBuffer): boolean {
  * If the buffer is a WOFF2 font, decompress it to raw TTF/OTF.
  * Otherwise return the buffer unchanged.
  *
- * The `wawoff2` dependency is loaded lazily on first WOFF2 encounter
- * so non-WOFF2 users pay no cost.
+ * Load the decoder only when the input is compressed.
  */
 export async function ensureRawFont(
   data: ArrayBuffer,
 ): Promise<ArrayBuffer> {
   if (!isWoff2(data)) return data;
-  const { decompress } = await import("wawoff2");
+  const { default: decompress } = await import("woff2-encoder/decompress");
   const result = await decompress(new Uint8Array(data));
-  return result.buffer as ArrayBuffer;
+  // A decoder can return a view into a larger buffer. Only expose font bytes.
+  if (result.buffer instanceof ArrayBuffer && result.byteLength === result.buffer.byteLength) {
+    return result.buffer;
+  }
+  return Uint8Array.from(result).buffer;
 }

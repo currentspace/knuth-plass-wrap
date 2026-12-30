@@ -153,7 +153,7 @@ export const COMPARISON_CASES: ComparisonCase[] = [
 export const COMPARISON_ROWS = [
   {
     criterion: "Primary input",
-    local: "Plain text + an explicit TTF/OTF binary",
+    local: "Plain text and a supplied TTF, OTF or WOFF2 font",
     justif: "Existing HTML + its computed browser styles",
   },
   {
@@ -163,8 +163,8 @@ export const COMPARISON_ROWS = [
   },
   {
     criterion: "Output",
-    local: "Line records; React renders one no-wrap div per line",
-    justif: "Enhanced inline DOM with links and emphasis cloned across lines",
+    local: "Line records, responsive React or plain paragraph enhancement",
+    justif: "Enhanced inline DOM with wrapping links, emphasis, and hard breaks",
   },
   {
     criterion: "Break model",
@@ -178,7 +178,7 @@ export const COMPARISON_ROWS = [
   },
   {
     criterion: "Failure posture",
-    local: "Caller receives lines or an empty result from the React wrapper",
+    local: "Native text when font coverage or line fit fails in the browser adapters",
     justif: "Unsupported paragraphs stay on native browser layout",
   },
   {

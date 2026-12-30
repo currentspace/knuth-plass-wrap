@@ -356,7 +356,7 @@ fn drive<T: bytemuck::AnyBitPattern + FixedSize + core::fmt::Debug, Ctx: DriverC
 
             // 3
             (
-                if state < 64 {
+                if (0..64).contains(&state) {
                     (ac.start_end_safe_to_break & (1 << state)) != 0
                 } else {
                     if let Ok(end_entry) = machine.entry(state, u16::from(aat::class::END_OF_TEXT)) {
@@ -635,9 +635,7 @@ impl DriverContext<ContextualEntryData> for ContextualCtx<'_> {
         if entry.payload.mark_index.get() != 0xFFFF {
             let lookup = self
                 .table
-                .lookups
-                .get(usize::from(entry.payload.mark_index.get()))
-                .ok()?;
+                .lookup(usize::from(entry.payload.mark_index.get()))?;
             if let Some(gid) = ac.buffer.info[self.mark].as_gid16() {
                 replacement = lookup.value(gid.to_u16()).ok();
             }
@@ -656,9 +654,7 @@ impl DriverContext<ContextualEntryData> for ContextualCtx<'_> {
         if entry.payload.current_index.get() != 0xFFFF {
             let lookup = self
                 .table
-                .lookups
-                .get(usize::from(entry.payload.current_index.get()))
-                .ok()?;
+                .lookup(usize::from(entry.payload.current_index.get()))?;
             if let Some(gid) = ac.buffer.info[idx].as_gid16() {
                 replacement = lookup.value(gid.to_u16()).ok();
             }

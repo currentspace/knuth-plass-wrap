@@ -1,7 +1,8 @@
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, type Plugin, type UserConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { resolve } from "path";
-import { copyFileSync, mkdirSync } from "fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { copyFileSync, mkdirSync } from "node:fs";
 
 const HYPHENATION_LANGS = [
   "en", "fr", "de", "es", "it", "pt", "nl", "sv", "no",
@@ -12,33 +13,34 @@ function copyWasmPlugin(): Plugin {
   return {
     name: "copy-wasm-assets",
     closeBundle() {
-      const distWasm = resolve(__dirname, "dist/wasm");
-      try {
-        mkdirSync(distWasm, { recursive: true });
-        copyFileSync(
-          resolve(__dirname, "wasm/pkg/kp_break_wasm.js"),
-          resolve(distWasm, "kp_break_wasm.js"),
-        );
-        copyFileSync(
-          resolve(__dirname, "wasm/pkg/kp_break_wasm_bg.wasm"),
-          resolve(distWasm, "kp_break_wasm_bg.wasm"),
-        );
-        copyFileSync(
-          resolve(__dirname, "wasm/pkg/kp_break_wasm.d.ts"),
-          resolve(distWasm, "kp_break_wasm.d.ts"),
-        );
+      const distWasm = resolve(import.meta.dirname, "dist/wasm");
+      mkdirSync(distWasm, { recursive: true });
+      // Keep the decoder lazy even for standalone ESM and UMD consumers.
+      const decoder = fileURLToPath(import.meta.resolve("woff2-encoder/decompress"));
+      copyFileSync(decoder, resolve(distWasm, "woff2-decompress.js"));
+      const packageDir = dirname(fileURLToPath(import.meta.resolve("woff2-encoder/package.json")));
+      copyFileSync(resolve(packageDir, "LICENSE"), resolve(distWasm, "woff2-LICENSE.txt"));
+      copyFileSync(
+        resolve(import.meta.dirname, "wasm/pkg/kp_break_wasm.js"),
+        resolve(distWasm, "kp_break_wasm.js"),
+      );
+      copyFileSync(
+        resolve(import.meta.dirname, "wasm/pkg/kp_break_wasm_bg.wasm"),
+        resolve(distWasm, "kp_break_wasm_bg.wasm"),
+      );
+      copyFileSync(
+        resolve(import.meta.dirname, "wasm/pkg/kp_break_wasm.d.ts"),
+        resolve(distWasm, "kp_break_wasm.d.ts"),
+      );
 
-        // Copy hyphenation trie binaries
-        const hyphenDir = resolve(distWasm, "hyphenation");
-        mkdirSync(hyphenDir, { recursive: true });
-        for (const lang of HYPHENATION_LANGS) {
-          copyFileSync(
-            resolve(__dirname, `crates/hypher-dynamic/tries/${lang}.bin`),
-            resolve(hyphenDir, `${lang}.bin`),
-          );
-        }
-      } catch (e) {
-        console.warn("Warning: could not copy WASM assets to dist/wasm/", e);
+      // Copy hyphenation trie binaries
+      const hyphenDir = resolve(distWasm, "hyphenation");
+      mkdirSync(hyphenDir, { recursive: true });
+      for (const lang of HYPHENATION_LANGS) {
+        copyFileSync(
+          resolve(import.meta.dirname, `crates/hypher-dynamic/tries/${lang}.bin`),
+          resolve(hyphenDir, `${lang}.bin`),
+        );
       }
     },
   };
@@ -49,23 +51,19 @@ function rewriteWasmImportPlugin(): Plugin {
     name: "rewrite-wasm-import",
     renderChunk(code) {
       return code
+        .replace(/["']woff2-encoder\/decompress["']/g, '"./wasm/woff2-decompress.js"')
         .replace(
           /["'][./]*wasm\/pkg\/kp_break_wasm\.js["']/g,
           '"./wasm/kp_break_wasm.js"',
         )
-        .replace(
-          /new URL\(["']\.\.\/\.\.\/wasm\/pkg\/hyphenation\/["'], import\.meta\.url\)/g,
-          'new URL("./wasm/hyphenation/", import.meta.url)',
-        )
-        .replace(
-          /(["'])\.\.\/\.\.\/wasm\/pkg\/hyphenation\/\1/g,
-          '"./wasm/hyphenation/"',
-        );
+        // Only skip URL expansion in this library build. The consumer must
+        // see the URL template to include the .bin files in its own build.
+        .replace(/(?:\/\* @vite-ignore \*\/\s*)?`\.\.\/\.\.\/crates\/hypher-dynamic\/tries\//g, "`./wasm/hyphenation/");
     },
   };
 }
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode }): UserConfig => {
   if (mode === "demo") {
     return {
       plugins: [react()],
@@ -78,22 +76,24 @@ export default defineConfig(({ mode }) => {
   if (mode === "umd") {
     return {
       plugins: [rewriteWasmImportPlugin()],
+      define: { "import.meta.url": "__kpScriptUrl" },
       publicDir: false,
       build: {
         lib: {
-          entry: resolve(__dirname, "src/core/index.ts"),
+          entry: resolve(import.meta.dirname, "src/core/index.ts"),
           name: "KnuthPlassWrap",
           formats: ["umd"],
           fileName: () => "knuth-plass-wrap.umd.js",
         },
         outDir: "dist",
         emptyOutDir: false,
-        rollupOptions: {
-          external: [/wasm\/pkg\/kp_break_wasm/, "wawoff2"],
+        rolldownOptions: {
+          external: [/wasm\/pkg\/kp_break_wasm/, "woff2-encoder/decompress"],
           output: {
+            // Capture the script location before any asynchronous font or trie loads.
+            intro: "const __kpScriptUrl = typeof document === 'undefined' ? globalThis.location?.href : document.currentScript?.src || document.baseURI;",
             globals: {
               "./wasm/kp_break_wasm.js": "KPBreakWasm",
-              wawoff2: "wawoff2",
             },
           },
         },
@@ -107,29 +107,24 @@ export default defineConfig(({ mode }) => {
     build: {
       lib: {
         entry: {
-          index: resolve(__dirname, "src/pkg-index.ts"),
-          core: resolve(__dirname, "src/core/index.ts"),
-          "core-node": resolve(__dirname, "src/core/wasm-node.ts"),
-          react: resolve(__dirname, "src/react/index.ts"),
+          index: resolve(import.meta.dirname, "src/pkg-index.ts"),
+          core: resolve(import.meta.dirname, "src/core/index.ts"),
+          "core-node": resolve(import.meta.dirname, "src/core/wasm-node.ts"),
+          react: resolve(import.meta.dirname, "src/react/index.ts"),
         },
         formats: ["es", "cjs"],
       },
-      rollupOptions: {
+      rolldownOptions: {
+        // Resolve import.meta.url against the emitted file in CommonJS.
+        platform: "node",
         external: [
           "react",
           "react-dom",
           "react/jsx-runtime",
-          "wawoff2",
+          "woff2-encoder/decompress",
           /^node:/,
           /wasm\/pkg\/kp_break_wasm/,
         ],
-        output: {
-          globals: {
-            react: "React",
-            "react-dom": "ReactDOM",
-            "react/jsx-runtime": "jsxRuntime",
-          },
-        },
       },
     },
   };

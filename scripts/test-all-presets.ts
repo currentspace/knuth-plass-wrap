@@ -6,14 +6,9 @@
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import { chromium, webkit, type Browser, type Page } from "playwright";
 
-const PRESETS = [
-  "Classic Knuth",
-  "Narrow Sans",
-  "Tricky Long Words",
-  "Heavy Garamond",
-  "Tight Mono",
-  "Wide Light",
-];
+import { COMPARISON_CASES } from "../src/demo/comparison-data";
+
+const PRESETS = COMPARISON_CASES.map((fixture) => fixture.shortLabel);
 
 const DEV_PORT = Number(process.env.KP_TEST_PORT ?? 5178);
 const BASE_URL =
@@ -88,7 +83,7 @@ function measureScript(presetName: string): string {
   // Self-contained JS that clicks a preset, waits, then measures Harfrust lines.
   // Uses only ES5 for Safari WebDriver compat.
   return `
-    var btns = document.querySelectorAll('button');
+    var btns = document.querySelectorAll('.case-picker button');
     for (var i = 0; i < btns.length; i++) {
       if (btns[i].textContent.indexOf('${presetName}') >= 0) {
         btns[i].click(); break;
@@ -99,7 +94,7 @@ function measureScript(presetName: string): string {
 }
 
 const COLLECT_SCRIPT = `
-  var allDivs = document.querySelectorAll('div');
+  var allDivs = document.querySelectorAll('[data-testid="local-line"]');
   var results = [];
   for (var i = 0; i < allDivs.length; i++) {
     var d = allDivs[i];
@@ -107,7 +102,6 @@ const COLLECT_SCRIPT = `
     if (cs.whiteSpace !== 'nowrap') continue;
     var el = d;
     var bcr = el.getBoundingClientRect();
-    if (bcr.width < 100 || bcr.width > 600 || d.textContent.length < 5) continue;
 
     var origTA = el.style.textAlign;
     var origTAL = el.style.textAlignLast;
@@ -145,33 +139,29 @@ interface LineResult {
 }
 
 function reportPreset(engine: string, preset: string, lines: LineResult[]) {
-  // Only look at lines that are in the Harfrust card (second half of results).
-  // The page shows two cards side-by-side; take the second half.
-  const half = Math.ceil(lines.length / 2);
-  const hfLines = lines.slice(half);
+  if (!lines.length) throw new Error(`${engine} ${preset} rendered no lines`);
 
-  const overflows = hfLines.filter(
-    (l) => !l.last && l.natW > l.containerW + 2,
+  const overflows = lines.filter(
+    (l) => l.gap < -0.5,
   );
-  const gaps = hfLines.filter(
-    (l) => !l.last && l.ta === "justify" && l.gap > 1,
+  const gaps = lines.filter(
+    (l) => !l.last && l.ta === "justify" && l.gap > 0.5,
   );
   const ok = overflows.length === 0 && gaps.length === 0;
 
-  console.log(`  ${ok ? "✓" : "✗"} ${engine} ${preset} (${hfLines.length} lines)`);
+  console.log(`  ${ok ? "✓" : "✗"} ${engine} ${preset} (${lines.length} lines)`);
   for (const l of overflows) {
     console.log(
-      `    OVERFLOW +${(l.natW - l.containerW).toFixed(1)}px: "${l.text}"`,
+      `    OVERFLOW +${(-l.gap).toFixed(1)}px: "${l.text}"`,
     );
   }
   for (const l of gaps) {
     console.log(`    GAP ${l.gap.toFixed(1)}px: "${l.text}"`);
   }
   if (!ok) {
-    for (const l of hfLines) {
-      const over = l.natW - l.containerW;
+    for (const l of lines) {
       const flag =
-        !l.last && over > 2 ? " <<<" : !l.last && l.gap > 1 ? " !!!" : "";
+        l.gap < -0.5 ? " <<<" : !l.last && l.gap > 0.5 ? " !!!" : "";
       console.log(
         `      natW=${l.natW} cW=${l.containerW} gap=${l.gap} ta=${l.ta}${flag} "${l.text}"`,
       );
@@ -186,66 +176,25 @@ async function testPlaywright(
   launchFn: () => Promise<Browser>,
 ) {
   const browser = await launchFn();
-  const page: Page = await browser.newPage({
-    viewport: { width: 1200, height: 1200 },
-  });
+  try {
+    const page: Page = await browser.newPage({
+      viewport: { width: 1200, height: 1200 },
+    });
 
-  console.log(`\n── ${engine} ──`);
-
-  await page.goto(BASE_URL, { waitUntil: "networkidle" });
-  await page
-    .getByText("Loading font & engine...")
-    .waitFor({ state: "hidden", timeout: 15_000 })
-    .catch(() => {});
-  await page.waitForSelector('button:has-text("Classic Knuth")', {
-    timeout: 15_000,
-  });
-
-  for (const preset of PRESETS) {
-    await page.click(`button:has-text("${preset}")`);
-    await page.waitForTimeout(1500);
-
-    const raw = (await page.evaluate(() => {
-      const allDivs = document.querySelectorAll("div");
-      const results: unknown[] = [];
-      for (const d of allDivs) {
-        const cs = getComputedStyle(d);
-        if (cs.whiteSpace !== "nowrap") continue;
-        const el = d as HTMLElement;
-        const bcr = el.getBoundingClientRect();
-        if (bcr.width < 100 || bcr.width > 600) continue;
-        if ((d.textContent?.length ?? 0) < 5) continue;
-
-        const origTA = el.style.textAlign;
-        const origTAL = el.style.textAlignLast;
-        el.style.textAlign = "start";
-        el.style.textAlignLast = "auto";
-        const range = document.createRange();
-        range.selectNodeContents(d);
-        const natW = range.getBoundingClientRect().width;
-        el.style.textAlign = origTA;
-        el.style.textAlignLast = origTAL;
-
-        const range2 = document.createRange();
-        range2.selectNodeContents(d);
-        const gap = bcr.right - range2.getBoundingClientRect().right;
-
-        results.push({
-          text: (d.textContent ?? "").substring(0, 50),
-          natW: Math.round(natW * 100) / 100,
-          containerW: Math.round(bcr.width * 100) / 100,
-          gap: Math.round(gap * 100) / 100,
-          ta: cs.textAlign,
-          last: cs.textAlign === "start",
-        });
-      }
-      return results;
-    })) as LineResult[];
-
-    reportPreset(engine, preset, raw);
+    console.log(`\n── ${engine} ──`);
+    await page.goto(BASE_URL);
+    for (const preset of PRESETS) {
+      const button = page.locator(".case-picker button").filter({ hasText: preset });
+      await button.click();
+      await page.locator('[data-testid="local-line"]').first().waitFor();
+      await page.locator("[data-status-label]").filter({ hasText: "enhanced" }).waitFor();
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const raw = await page.evaluate<string>(`(() => { ${COLLECT_SCRIPT} })()`);
+      reportPreset(engine, preset, JSON.parse(raw) as LineResult[]);
+    }
+  } finally {
+    await browser.close();
   }
-
-  await browser.close();
 }
 
 function isBrowserInstallError(error: unknown): boolean {
@@ -323,7 +272,7 @@ async function testSafari() {
       height: 1200,
     });
 
-    console.log("\n── Safari 26.4 ──");
+    console.log("\n── Safari native ──");
 
     await wd("POST", `/session/${sid}/url`, {
       url: BASE_URL,

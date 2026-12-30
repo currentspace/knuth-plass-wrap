@@ -86,7 +86,7 @@ export function FontPicker({
           >
             {fonts.map((f, i) => (
               <button
-                key={i}
+                key={f.label}
                 type="button"
                 onClick={() => {
                   onChange(i);

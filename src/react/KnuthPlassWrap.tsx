@@ -1,27 +1,54 @@
+import { keyedLines } from "../lib/keyed-lines.js";
 import {
   use,
   useMemo,
+  useCallback,
+  useState,
   useDeferredValue,
   type ReactNode,
   type CSSProperties,
 } from "react";
-import { init, layoutParagraph } from "../core/wasm";
-import type { HzLine } from "../core/types";
-import { SIMILAR_DEM } from "../core/constants";
+import { init } from "../core/wasm.js";
+import { layoutWithSharedFont } from "../core/font-pool.js";
+import { useLayoutFont } from "../hooks/useLayoutFont.js";
+import { lineStyle } from "../core/line-style.js";
+import { SIMILAR_DEM } from "../core/constants.js";
 import {
   registerFontBinary,
   registerFontBinaryMap,
-} from "../lib/resolve-font-binary";
-import { ensureRawFont } from "../lib/decode-woff2";
-import { loadHyphenationLangs } from "../core/hyphenation";
+} from "../lib/resolve-font-binary.js";
+import { ensureRawFont } from "../lib/decode-woff2.js";
+import { loadHyphenationLangs } from "../core/hyphenation.js";
 
 const fontCache = new Map<string, Promise<ArrayBuffer>>();
+const fontMapCache = new WeakMap<
+  Record<number, ArrayBuffer>,
+  ReturnType<typeof registerFontBinaryMap>
+>();
+
+// React discards useMemo values when the first render suspends. Reuse the
+// registration and its promise across retries, just as for individual fonts.
+function registerFontMap(fonts: Record<number, ArrayBuffer>) {
+  let registration = fontMapCache.get(fonts);
+  if (!registration) {
+    const entries = Object.entries(fonts).map(([weight, binary]) => ({
+      binary,
+      weight: Number(weight),
+    }));
+    registration = registerFontBinaryMap("KPFont", entries);
+    fontMapCache.set(fonts, registration);
+  }
+  return registration;
+}
 
 function fetchFont(url: string): Promise<ArrayBuffer> {
   let p = fontCache.get(url);
   if (!p) {
     p = fetch(url)
-      .then((r) => r.arrayBuffer())
+      .then((r) => {
+        if (!r.ok) throw new Error(`Failed to load font (${r.status})`);
+        return r.arrayBuffer();
+      })
       .then((buf) => ensureRawFont(buf));
     fontCache.set(url, p);
   }
@@ -49,7 +76,7 @@ export interface KnuthPlassWrapProps {
   text: string;
   /** Raw TTF/OTF font binary (variable font — covers all weights). */
   fontData?: ArrayBuffer;
-  /** URL to a TTF/OTF font file. Fetched and cached automatically. */
+  /** URL to a TTF, OTF or WOFF2 font file. Fetched and cached automatically. */
   fontUrl?: string;
   /** Map of weight → font binary for static font families.
    *  Keys are CSS font-weight values (e.g. 400, 700).
@@ -57,8 +84,8 @@ export interface KnuthPlassWrapProps {
   fontDataMap?: Record<number, ArrayBuffer>;
   /** Font size in CSS pixels. */
   fontSize: number;
-  /** Target line width in CSS pixels. */
-  lineWidth: number;
+  /** Target width in CSS pixels. Omit to follow the container content box. */
+  lineWidth?: number;
   /** CSS font-family for rendering. Only needed when NOT using scoped font
    *  registration (i.e. when you manage @font-face yourself). */
   fontFamily?: string;
@@ -78,8 +105,8 @@ export interface KnuthPlassWrapProps {
   opticalSizing?: "auto" | "none" | number;
   /** Enable automatic hyphenation. Default: false. */
   hyphenate?: boolean;
-  /** ISO 639-1 language code for hyphenation (e.g. `"en"`, `"de"`, `"fr"`).
-   *  Also passed through for language-sensitive shaping. Default: `"en"`. */
+  /** Language tag for shaping and hyphenation (e.g. `"en-US"`, `"de"`).
+   *  Regional tags fall back to their primary language dictionary. Default: `"en"`. */
   lang?: string;
   /** Text direction metadata. Default: "auto". */
   dir?: "auto" | "ltr" | "rtl";
@@ -95,19 +122,6 @@ export interface KnuthPlassWrapProps {
   style?: CSSProperties;
   /** Fallback content shown while WASM or font is loading. */
   fallback?: ReactNode;
-}
-
-function resolveOpsz(
-  opticalSizing: "auto" | "none" | number | undefined,
-  fontSize: number,
-): { wasmOpsz: number; cssOpticalSizing: "auto" | "none"; cssOpszValue: number | null } {
-  if (opticalSizing === "none") {
-    return { wasmOpsz: 0, cssOpticalSizing: "none", cssOpszValue: null };
-  }
-  if (typeof opticalSizing === "number") {
-    return { wasmOpsz: opticalSizing, cssOpticalSizing: "none", cssOpszValue: opticalSizing };
-  }
-  return { wasmOpsz: fontSize, cssOpticalSizing: "auto", cssOpszValue: null };
 }
 
 function closestWeight(
@@ -175,39 +189,34 @@ export function KnuthPlassWrap({
     return null;
   }, [fontDataProp, fetchedData, fontDataMap, numericWeight]);
 
-  const scopedFamily = useMemo(() => {
-    if (fontFamily) return null;
-    if (!fontData && !fontDataMap) return null;
+  let registration;
+  if (!fontFamily && fontData) {
+    registration = fontDataMap
+      ? registerFontMap(fontDataMap)
+      : registerFontBinary("KPFont", fontData);
+    if (typeof document !== "undefined") use(registration.ready);
+  }
+  const effectiveFamily = fontFamily ?? registration?.name;
 
-    if (fontDataMap) {
-      const entries = Object.entries(fontDataMap).map(([w, buf]) => ({
-        binary: buf,
-        weight: Number(w),
-      }));
-      const reg = registerFontBinaryMap("KPFont", entries);
-      use(reg.ready);
-      return reg.name;
-    }
-
-    if (fontData) {
-      const reg = registerFontBinary("KPFont", fontData);
-      use(reg.ready);
-      return reg.name;
-    }
-
-    return null;
-  }, [fontFamily, fontData, fontDataMap]);
-
-  const effectiveFamily = fontFamily ?? scopedFamily;
-
-  const deferredLineWidth = useDeferredValue(lineWidth);
-  const { wasmOpsz, cssOpticalSizing, cssOpszValue } = resolveOpsz(opticalSizing, fontSize);
+  useLayoutFont(fontData);
+  const [availableWidth, setAvailableWidth] = useState(0);
+  const observe = useCallback((element: HTMLDivElement | null) => {
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      setAvailableWidth(entry.contentRect.width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const deferredLineWidth = useDeferredValue(lineWidth ?? availableWidth);
+  const automaticSize = opticalSizing === "auto" ? fontSize : 0;
+  const wasmOpsz = typeof opticalSizing === "number" ? opticalSizing : automaticSize;
   const wasmItal = fontStyle === "italic" || fontStyle === "oblique" ? 12 : 0;
 
   const lines = useMemo(() => {
-    if (!fontData) return [];
+    if (!fontData || deferredLineWidth <= 0 || writingMode !== "horizontal-tb") return [];
     try {
-      return layoutParagraph(fontData, {
+      return layoutWithSharedFont(fontData, {
         text,
         fontSize,
         lineWidth: deferredLineWidth,
@@ -246,12 +255,7 @@ export function KnuthPlassWrap({
 
   const lh = Math.round(fontSize * lineHeightMult);
 
-  const variationParts: string[] = [];
-  if (cssOpszValue !== null) {
-    variationParts.push(`'opsz' ${cssOpszValue}`);
-  }
-
-  const lineStyleBase: CSSProperties = {
+  const typography = {
     fontFamily: effectiveFamily,
     fontSize,
     fontWeight: numericWeight,
@@ -259,56 +263,36 @@ export function KnuthPlassWrap({
     fontStretch,
     lineHeight: `${lh}px`,
     color,
-    whiteSpace: "nowrap",
-    direction: dir === "auto" ? undefined : dir,
     writingMode,
-    fontKerning: "normal",
-    fontOpticalSizing: cssOpticalSizing,
-    fontVariantLigatures: liga ? "common-ligatures" : "no-common-ligatures",
-    fontFeatureSettings: liga
-      ? '"kern" 1, "liga" 1, "clig" 1'
-      : '"kern" 1, "liga" 0, "clig" 0',
   };
-
-  if (variationParts.length > 0) {
-    lineStyleBase.fontVariationSettings = variationParts.join(", ");
-  }
+  const nativeLayout = !lines.length || lines.some((line) => line.overfull || line.missingGlyphs);
 
   return (
-    <div className={className} style={style} lang={lang} dir={dir}>
-      {lines.map((line, i) => {
-        const isJustified = !line.last && line.segments.length > 1;
-        const isHz = "wdth" in line && (line as HzLine).wdth !== 100;
-
-        const divStyle: CSSProperties = {
-          ...lineStyleBase,
-          width: deferredLineWidth,
-          height: lh,
-        };
-
-        if (isHz) {
-          const fvsParts = [`'wdth' ${(line as HzLine).wdth}`];
-          if (cssOpszValue !== null) {
-            fvsParts.push(`'opsz' ${cssOpszValue}`);
-          } else if (cssOpticalSizing === "auto") {
-            // font-variation-settings overrides all auto-computed axes,
-            // so we must explicitly preserve opsz=fontSize when setting wdth.
-            fvsParts.push(`'opsz' ${fontSize}`);
-          }
-          divStyle.fontVariationSettings = fvsParts.join(", ");
-        }
-
-        if (isJustified) {
-          divStyle.textAlign = "justify";
-          divStyle.textAlignLast = "justify";
-        }
-
-        return (
-          <div key={i} style={divStyle}>
-            {line.text}
-          </div>
-        );
-      })}
+    <div
+      className={className}
+      style={style}
+      lang={lang}
+      dir={dir}
+      ref={lineWidth === undefined ? observe : undefined}
+    >
+      {nativeLayout ? (fallback ?? (
+        <div style={{ ...typography, width: lineWidth, whiteSpace: "pre-line", overflowWrap: "anywhere" }}>
+          {text}
+        </div>
+      )) : keyedLines(lines).map(({ line, key }) => (
+        <div
+          key={key}
+          data-kp-break={line.breakKind}
+          style={{
+            ...typography,
+            ...lineStyle(line, wasmOpsz, liga),
+            width: deferredLineWidth,
+            minHeight: lh,
+          }}
+        >
+          {line.text}
+        </div>
+      ))}
     </div>
   );
 }

@@ -375,7 +375,7 @@ fn apply_state_machine_kerning(
 
             // 3
             (
-                if state < 64 {
+                if (0..64).contains(&state) {
                     (c.start_end_safe_to_break & (1 << state)) != 0
                 } else {
                     if let Ok(end_entry) = subtable.entry(state, aat::class::END_OF_TEXT) {

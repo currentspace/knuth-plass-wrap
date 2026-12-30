@@ -1,3 +1,4 @@
+import { keyedLines } from "../lib/keyed-lines";
 import {
   use,
   useMemo,
@@ -160,7 +161,7 @@ export function KPHarfrustCard({
   return (
     <Card label="Knuth–Plass — Harfrust" accent="#1a6b5a" note={note} sourceUrl={sourceUrl}>
       <div className={className} style={{ width: deferredWidth, ...containerStyle }}>
-        {lines.map((line, i) => {
+        {keyedLines(lines).map(({ line, key }) => {
           const isJustified = !line.last && line.segments.length > 1;
           const isHz = line.wdth !== 100;
 
@@ -193,7 +194,7 @@ export function KPHarfrustCard({
           }
 
           return (
-            <div key={i} style={baseStyle}>
+            <div key={key} style={baseStyle}>
               {line.text}
             </div>
           );

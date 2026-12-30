@@ -1,7 +1,7 @@
 import eslint from "@eslint/js";
 import { defineConfig } from "eslint/config";
 
-import reactPlugin from "eslint-plugin-react";
+import reactPlugin from "@eslint-react/eslint-plugin";
 import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
 import globals from "globals";
@@ -11,9 +11,8 @@ export default defineConfig(
   // ── Global ignores ───────────────────────────────────────────────────
   {
     ignores: [
-      "dist/**",
+      "**/dist/**",
       "node_modules/**",
-      "vendor/**",
       "*.png",
       "screenshot*.png",
       "wasm/**",
@@ -31,22 +30,16 @@ export default defineConfig(
   {
     languageOptions: {
       parserOptions: {
-        projectService: {
-          allowDefaultProject: ["eslint.config.ts", "vite.config.ts", "playwright.config.ts"],
-        },
+        projectService: true,
         tsconfigRootDir: import.meta.dirname,
       },
     },
   },
 
-  // ── React plugin (recommended + jsx-runtime for React 19) ───────────
+  // ── React plugin (recommended for TypeScript and React 19) ───────────
   {
     files: ["**/*.{tsx,jsx}"],
-    ...reactPlugin.configs.flat.recommended,
-    ...reactPlugin.configs.flat["jsx-runtime"],
-    settings: {
-      react: { version: "detect" },
-    },
+    ...reactPlugin.configs["recommended-typescript"],
   },
 
   // ── React Hooks: recommended-latest (all React Compiler rules) ──────

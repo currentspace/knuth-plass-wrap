@@ -71,7 +71,8 @@ fn apply_value(
                         let inner = data.read_at::<u16>(rec_offset + 2).ok()?;
                         value = vs
                             .compute_delta(DeltaSetIndex { outer, inner }, coords)
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .to_i32();
                         worked |= value != 0;
                     }
                 }

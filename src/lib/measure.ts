@@ -1,5 +1,5 @@
-import type { WdthRange } from "./types";
-import { HZ_TARGET_PCT } from "./constants";
+import type { WdthRange } from "./types.js";
+import { HZ_TARGET_PCT } from "./constants.js";
 
 export function shapingCSS(liga = true): Record<string, string> {
   const ligVal = liga ? 1 : 0;

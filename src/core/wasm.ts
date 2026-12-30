@@ -1,6 +1,6 @@
-import type { BinaryData, Line, HzLine, InitInput, LayoutOptions } from "./types";
-import { SIMILAR_DEM } from "./constants";
-import { _setHyphenationBindings } from "./hyphenation";
+import type { BinaryData, Line, HzLine, InitInput, LayoutOptions } from "./types.js";
+import { SIMILAR_DEM } from "./constants.js";
+import { _setHyphenationBindings } from "./hyphenation.js";
 
 type RawLayoutFn = (
   font_data: Uint8Array,
@@ -97,9 +97,7 @@ export async function init(input?: InitInput): Promise<void> {
   }
 
   _initPromise = (async () => {
-    const mod = await import(
-      /* @vite-ignore */ "../../wasm/pkg/kp_break_wasm.js"
-    );
+    const mod = await import("../../wasm/pkg/kp_break_wasm.js");
 
     if (input !== undefined) {
       await mod.default({ module_or_path: input });
@@ -108,15 +106,12 @@ export async function init(input?: InitInput): Promise<void> {
     }
 
     _layoutFn = mod.layout_paragraph as RawLayoutFn;
-    _measureFn = mod.measure_word_width as RawMeasureFn;
-    _registerFontFn = mod.register_layout_font as RawRegisterFontFn;
-    _unregisterFontFn = mod.unregister_layout_font as RawUnregisterFontFn;
+    _measureFn = mod.measure_word_width;
+    _registerFontFn = mod.register_layout_font;
+    _unregisterFontFn = mod.unregister_layout_font;
     _layoutWithFontFn = mod.layout_paragraph_for_font as RawLayoutWithFontFn;
 
-    _setHyphenationBindings(
-      mod.load_hyphenation_data as (lang: string, data: Uint8Array) => void,
-      mod.has_hyphenation_data as (lang: string) => boolean,
-    );
+    _setHyphenationBindings(mod.load_hyphenation_data, mod.has_hyphenation_data);
   })();
 
   await _initPromise;
@@ -196,8 +191,8 @@ export function layoutParagraph(
 
 /**
  * Register a font binary once and reuse the returned handle for repeated
- * layouts. This lets the WASM engine reuse parsed font state and shaping
- * caches across calls.
+ * layouts. This lets the WASM engine reuse font bytes and cached advances
+ * across calls.
  */
 export function registerLayoutFont(fontData: BinaryData): number {
   if (!_registerFontFn) {

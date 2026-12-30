@@ -1,3 +1,4 @@
+import { keyedLines } from "../lib/keyed-lines";
 import { type ReactNode, type CSSProperties } from "react";
 import type { Font, Line } from "../lib/types";
 import { shapingCSS } from "../lib/measure";
@@ -17,7 +18,7 @@ export function JustifiedLines({
 
   return (
     <div style={{ width: lineWidth }}>
-      {lines.map((line, i) => {
+      {keyedLines(lines).map(({ line, key }) => {
         const isJustified = !line.last && line.segments.length > 1;
 
         const divStyle: CSSProperties = {
@@ -38,7 +39,7 @@ export function JustifiedLines({
         }
 
         return (
-          <div key={i} style={divStyle}>
+          <div key={key} style={divStyle}>
             {line.text}
           </div>
         );

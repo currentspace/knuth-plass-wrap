@@ -1,4 +1,4 @@
-import type { BinaryData } from "./types";
+import type { BinaryData } from "./types.js";
 
 let _loadFn: ((lang: string, data: Uint8Array) => void) | null = null;
 let _hasFn: ((lang: string) => boolean) | null = null;
@@ -48,7 +48,12 @@ export function hasHyphenationData(lang: string): boolean {
 }
 
 const _fetchCache = new Map<string, Promise<void>>();
-const DEFAULT_HYPHENATION_BASE_URL = "../../wasm/pkg/hyphenation/";
+
+/** Prefer an explicitly installed dictionary, then the bundled primary language. */
+export function dictionaryKey(tag: string): string {
+  if (hasHyphenationData(tag)) return tag;
+  return tag.split(/[-_]/, 1)[0].toLowerCase();
+}
 
 /**
  * Fetch and load hyphenation trie data for one or more languages.
@@ -72,24 +77,29 @@ export async function loadHyphenationLangs(
   langs: string[],
   options?: { baseUrl?: string },
 ): Promise<void> {
-  const baseUrl =
-    options?.baseUrl ??
-    new URL(DEFAULT_HYPHENATION_BASE_URL, import.meta.url).href;
-
-  const promises = langs.map((lang) => {
+  const promises = langs.map((tag) => {
+    const lang = options?.baseUrl === undefined ? dictionaryKey(tag) : tag;
     if (hasHyphenationData(lang)) return Promise.resolve();
 
     let p = _fetchCache.get(lang);
     if (!p) {
-      const url = `${baseUrl.replace(/\/$/, "")}/${lang}.bin`;
+      // Keep the complete filename in new URL so application bundlers can
+      // discover the dictionaries and rewrite their URLs when hashing assets.
+      const url = options?.baseUrl !== undefined
+        ? `${options.baseUrl.replace(/\/$/, "")}/${lang}.bin`
+        : new URL(/* @vite-ignore */ `../../crates/hypher-dynamic/tries/${lang}.bin`, import.meta.url).href;
       p = fetch(url)
         .then((r) => {
           if (!r.ok) throw new Error(`Failed to fetch hyphenation data for "${lang}": ${r.status}`);
+          if (r.headers.get("content-type")?.includes("text/html")) {
+            throw new Error(`Expected hyphenation data for "${lang}", received HTML`);
+          }
           return r.arrayBuffer();
         })
         .then((buf) => {
           loadHyphenationData(lang, buf);
-        });
+        })
+        .finally(() => _fetchCache.delete(lang));
       _fetchCache.set(lang, p);
     }
     return p;

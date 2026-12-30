@@ -58,7 +58,6 @@ function tokenRects(root: HTMLElement): TokenRect[] {
     node = walker.nextNode();
   }
 
-  range.detach();
   return result;
 }
 

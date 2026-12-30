@@ -1,3 +1,5 @@
+import { keyedLines } from "../lib/keyed-lines";
+import { version as justifVersion } from "justif/package.json";
 import {
   Suspense,
   use,
@@ -8,12 +10,11 @@ import {
   type Dispatch,
   type ReactNode,
 } from "react";
-import {
-  hasHyphenationData,
-  init,
-  layoutParagraph,
-  loadHyphenationData,
-} from "../core";
+import { init } from "../core/wasm";
+import { lineStyle } from "../core/line-style";
+import { layoutWithSharedFont } from "../core/font-pool";
+import { useLayoutFont } from "../hooks/useLayoutFont";
+import { hasHyphenationData, loadHyphenationData } from "../core/hyphenation";
 import type { HzLine, Line } from "../core/types";
 import {
   COMPARISON_CASES,
@@ -36,8 +37,7 @@ import "./comparison.css";
 
 const LOCAL_REPO = "https://github.com/currentspace/knuth-plass-wrap";
 const JUSTIF_REPO = "https://github.com/lyallcooper/justif";
-const JUSTIF_COMMIT =
-  "https://github.com/lyallcooper/justif/tree/2210dcd0c0f7a9ece1cebb84b91c14094f3afe58";
+const JUSTIF_RELEASE = `https://www.npmjs.com/package/justif/v/${justifVersion}`;
 const HN_THREAD = "https://news.ycombinator.com/item?id=48946738";
 const EN_HYPHENATION_URL = new URL(
   "../../crates/hypher-dynamic/tries/en.bin",
@@ -117,7 +117,7 @@ function ensureLocalLayout(
     promise = Promise.resolve().then(() => {
       const started = performance.now();
       try {
-        const lines = layoutParagraph(fontData, {
+        const lines = layoutWithSharedFont(fontData, {
           text,
           fontSize,
           lineWidth: width,
@@ -145,6 +145,10 @@ function ensureLocalLayout(
         };
       }
     });
+    if (localLayoutCache.size >= 32) {
+      const oldest = localLayoutCache.keys().next();
+      if (!oldest.done) localLayoutCache.delete(oldest.value);
+    }
     localLayoutCache.set(signature, promise);
   }
   return promise;
@@ -187,6 +191,7 @@ function LocalOutput({
   dispatch: Dispatch<MetricAction>;
 }): ReactNode {
   const fontData = use(ensureEngineFont(font));
+  useLayoutFont(fontData);
   const outputRef = useRef<HTMLDivElement>(null);
   const lineHeight = Math.round(fontSize * 1.55);
   const layout = use(
@@ -235,28 +240,20 @@ function LocalOutput({
       }
       aria-label={`knuth-plass-wrap output in ${font.label}`}
     >
-      {layout.lines.map((line, index) => {
+      {keyedLines(layout.lines).map(({ line, key }) => {
         const hzLine = line as HzLine;
         const widthAdjusted = "wdth" in hzLine && Math.abs(hzLine.wdth - 100) > 0.01;
-        const variationSettings = widthAdjusted
-          ? `'wdth' ${hzLine.wdth}, 'opsz' ${fontSize}`
-          : undefined;
-        const justified = !line.last && line.segments.length > 1;
         return (
           <div
             className="kp-line"
-            data-hyphenated={line.text.endsWith("-") ? "true" : undefined}
+            data-hyphenated={line.breakKind.endsWith("hyphen") ? "true" : undefined}
             data-microtype={widthAdjusted ? "true" : undefined}
             data-testid="local-line"
-            key={`${index}-${line.text}`}
+            key={key}
             style={{
               width,
               height: lineHeight,
-              whiteSpace: "nowrap",
-              textAlign: justified ? "justify" : "start",
-              textAlignLast: justified ? "justify" : "auto",
-              fontVariationSettings: variationSettings,
-              fontOpticalSizing: widthAdjusted ? "none" : "auto",
+              ...lineStyle(line, fontSize),
             }}
           >
             {line.text}
@@ -401,7 +398,7 @@ function EngineCard({
             <h3>{local ? "knuth-plass-wrap" : "Justif"}</h3>
           </div>
         </div>
-        <span className="version-chip">{local ? "v2.0.0" : "v0.5.1"}</span>
+        <span className="version-chip">{local ? "v2.0.0" : `v${justifVersion}`}</span>
       </header>
 
       <div className="engine-feature-strip">
@@ -796,7 +793,7 @@ function ArchitectureSection(): ReactNode {
               <span>04</span>
               <div>
                 <strong>Return line records</strong>
-                <p>React is one renderer; Canvas, SVG, and Node are possible.</p>
+                <p>Render directly in HTML or React, or use the line data in Canvas, SVG and Node.</p>
               </div>
             </li>
           </ol>
@@ -864,9 +861,8 @@ function ComparisonMatrix(): ReactNode {
           <h2 id="matrix-title">The implementation ledger</h2>
         </div>
         <p>
-          This is a current-code comparison, pinned to this repo at v2.0.0 and
-          released Justif v0.5.1—not a generic comparison of every possible
-          HarfBuzz or Knuth–Plass implementation.
+          This comparison covers the code in this repo at v2.0.0 and
+          Justif v{justifVersion}.
         </p>
       </div>
 
@@ -928,7 +924,7 @@ function TradeoffsSection(): ReactNode {
             <div>
               <h4>Advantages</h4>
               <ul>
-                <li>Shapes the supplied font binary rather than a browser approximation.</li>
+                <li>Shapes the supplied font and verifies each line at its final axis settings.</li>
                 <li>Headless line data works beyond ordinary article DOM.</li>
                 <li>Rust/WASM engine and reusable font handles isolate the core.</li>
                 <li>UAX #14 opportunities and 17 on-demand hyphenation tries.</li>
@@ -971,9 +967,9 @@ function TradeoffsSection(): ReactNode {
               <h4>Costs & limits</h4>
               <ul>
                 <li>Canvas/DOM calibration and correction make the implementation browser-sensitive.</li>
-                <li>Mixed bidi, vertical text, Thai/Lao, media, br, forms, and several inline layouts fall back.</li>
+                <li>Mixed bidi, vertical text, Thai, Lao, Khmer, images, and forms fall back to browser layout.</li>
                 <li>Managed inline elements are clones; direct event listeners and old node references do not follow.</li>
-                <li>Content or computed-style changes require destroy plus a fresh scan.</li>
+                <li>Style changes require a rescan. Content changes require a new controller.</li>
                 <li>Avoiding a first-paint reflow can mean render-blocking the enhancer.</li>
               </ul>
             </div>
@@ -1074,10 +1070,10 @@ function MethodSection(): ReactNode {
           <strong>knuth-plass-wrap repository</strong>
           <small>Rust/WASM engine, React renderer, tests, real fonts ↗</small>
         </a>
-        <a href={JUSTIF_COMMIT} target="_blank" rel="noreferrer">
+        <a href={JUSTIF_RELEASE} target="_blank" rel="noreferrer">
           <span>Source 02</span>
-          <strong>Justif pinned source</strong>
-          <small>0.5.1-era implementation at 2210dcd ↗</small>
+          <strong>Justif release</strong>
+          <small>Published package v{justifVersion} ↗</small>
         </a>
         <a href={HN_THREAD} target="_blank" rel="noreferrer">
           <span>Source 03</span>
@@ -1124,7 +1120,7 @@ export default function App(): ReactNode {
           <div className="hero-copy">
             <p className="eyebrow">
               <span>Implementation comparison</span>
-              <span>23 July 2026</span>
+              <span>29 December 2026</span>
             </p>
             <h1 id="hero-title">
               Same paragraph.{" "}
@@ -1133,8 +1129,7 @@ export default function App(): ReactNode {
             </h1>
             <p className="hero-deck">
               A code-grounded comparison of <strong>knuth-plass-wrap</strong>{" "}
-              and the new <strong>Justif</strong> project—with both released
-              engines running side by side against the same real font files.
+              and <strong>Justif</strong>, running side by side with the same font files.
             </p>
             <div className="hero-actions">
               <a href="#live-lab">
@@ -1181,8 +1176,8 @@ export default function App(): ReactNode {
           </div>
           <div>
             <span>B</span>
-            <strong>Justif 0.5.1</strong>
-            <small>released 23 July 2026</small>
+            <strong>Justif {justifVersion}</strong>
+            <small>pinned npm release</small>
           </div>
           <a href={JUSTIF_REPO} target="_blank" rel="noreferrer">
             Both MIT licensed <span aria-hidden="true">↗</span>

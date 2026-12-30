@@ -38,7 +38,7 @@ features = ["extern_crate_alloc"]
 version = "0.1"
 
 [dependencies.read-fonts]
-version = "0.39.0"
+version = "0.47"
 features = ["libm"]
 default-features = false
 

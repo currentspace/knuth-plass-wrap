@@ -1,4 +1,4 @@
-use harfrust::{Feature, FontRef, ShaperData, ShaperInstance, Tag, UnicodeBuffer};
+use harfrust::{Direction, Feature, FontRef, ShaperData, ShaperInstance, Tag, UnicodeBuffer};
 use icu_segmenter::LineSegmenter;
 use serde::Serialize;
 use std::cell::RefCell;
@@ -23,7 +23,8 @@ const FLAG_DEM: f64 = 3000.0;
 const FIT_DEM: f64 = 3000.0;
 const WIDOW_PENALTY: f64 = 50.0;
 const HYPHEN_PENALTY: f64 = 50.0;
-const HZ_TARGET_PCT: f64 = 0.03;
+const MAX_SHAPE_CACHE_ENTRIES: usize = 4096;
+const MAX_CACHE_KEY_BYTES: usize = 512;
 const SPACE_SHRINK_RATIO: f64 = 0.2;
 
 const T_BOX: u8 = 0;
@@ -38,7 +39,8 @@ thread_local! {
 
 struct RegisteredFont {
     data: Vec<u8>,
-    shape_cache: HashMap<String, f64>,
+    shaper: Option<ShaperData>,
+    shape_cache: ShapeCache,
 }
 
 thread_local! {
@@ -60,7 +62,10 @@ pub fn register_layout_font(font_data: &[u8]) -> u32 {
             handle,
             RegisteredFont {
                 data: font_data.to_vec(),
-                shape_cache: HashMap::new(),
+                shaper: FontRef::new(font_data)
+                    .ok()
+                    .map(|font| ShaperData::new(&font)),
+                shape_cache: ShapeCache::default(),
             },
         );
     });
@@ -89,9 +94,19 @@ pub fn has_hyphenation_data(lang: &str) -> bool {
 fn hyphenate_word<'a>(word: &'a str, lang_code: &str) -> Vec<&'a str> {
     TRIE_CACHE.with(|c| {
         let cache = c.borrow();
-        match cache.get(lang_code) {
+        let primary = lang_code
+            .split(['-', '_'])
+            .next()
+            .unwrap_or(lang_code)
+            .to_ascii_lowercase();
+        let key = if cache.contains_key(lang_code) {
+            lang_code
+        } else {
+            &primary
+        };
+        match cache.get(key) {
             Some(trie_data) => {
-                let (l, r) = hypher_dynamic::default_bounds(lang_code);
+                let (l, r) = hypher_dynamic::default_bounds(key);
                 hypher_dynamic::hyphenate(word, trie_data, l, r).collect()
             }
             None => vec![word], // graceful degradation: no hyphenation
@@ -101,17 +116,19 @@ fn hyphenate_word<'a>(word: &'a str, lang_code: &str) -> Vec<&'a str> {
 
 // ─── KP Break (existing, unchanged API) ─────────────────────────────────
 
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    width: f64,
+    stretch: f64,
+    shrink: f64,
+}
+
 struct ActiveNode {
-    pos: i32,
-    line: i32,
+    start: usize,
+    end: usize,
     fit: u8,
-    a_w: f64,
-    a_y: f64,
-    a_z: f64,
-    a_hy: f64,
-    a_hz: f64,
     dem: f64,
-    prev: i32,
+    prev: Option<usize>,
     flagged: bool,
 }
 
@@ -142,255 +159,28 @@ pub fn kp_break_pass(
     extra_stretch: f64,
     extra_shrink: f64,
 ) -> Vec<u32> {
-    let n = types.len();
-
-    let mut c_w = vec![0.0f64; n + 1];
-    let mut c_y = vec![0.0f64; n + 1];
-    let mut c_z = vec![0.0f64; n + 1];
-    let mut c_hy = vec![0.0f64; n + 1];
-    let mut c_hz = vec![0.0f64; n + 1];
-
-    for i in 0..n {
-        let t = types[i];
-        c_w[i + 1] = c_w[i] + if t == T_BOX || t == T_GLUE { w[i] } else { 0.0 };
-        c_y[i + 1] = c_y[i] + if t == T_GLUE { y[i] } else { 0.0 };
-        c_z[i + 1] = c_z[i] + if t == T_GLUE { z[i] } else { 0.0 };
-        c_hy[i + 1] = c_hy[i] + if t == T_BOX { hy[i] } else { 0.0 };
-        c_hz[i + 1] = c_hz[i] + if t == T_BOX { hz[i] } else { 0.0 };
-    }
-
-    let mut nodes: Vec<ActiveNode> = Vec::with_capacity(n);
-    nodes.push(ActiveNode {
-        pos: -1,
-        line: 0,
-        fit: 1,
-        a_w: 0.0,
-        a_y: 0.0,
-        a_z: 0.0,
-        a_hy: 0.0,
-        a_hz: 0.0,
-        dem: 0.0,
-        prev: -1,
-        flagged: false,
-    });
-
-    let mut active: Vec<usize> = vec![0];
-    let mut last_deactivated: i32 = -1;
-    let mut had_emergency = false;
-
-    for b in 0..n {
-        let t = types[b];
-        if t == T_BOX {
-            continue;
-        }
-        if t == T_PEN && p[b] >= INF {
-            continue;
-        }
-        if t == T_GLUE && (b == 0 || types[b - 1] != T_BOX) {
-            continue;
-        }
-
-        let is_flagged = t == T_PEN && f[b] != 0;
-
-        struct Best {
-            node_idx: i32,
-            dem: f64,
-            fit: u8,
-        }
-        let mut best4 = [
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 0,
-            },
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 1,
-            },
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 2,
-            },
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 3,
-            },
-        ];
-
-        let mut dead: Vec<usize> = Vec::new();
-
-        for ai in 0..active.len() {
-            let ni = active[ai];
-            let a = &nodes[ni];
-
-            let mut lw = c_w[b + 1] - a.a_w;
-            let mut ly = c_y[b + 1] - a.a_y;
-            let mut lz = c_z[b + 1] - a.a_z;
-
-            if t == T_GLUE {
-                lw -= w[b];
-                ly -= y[b];
-                lz -= z[b];
-            }
-            if t == T_PEN {
-                lw += w[b];
-            }
-
-            let hz_y = c_hy[b + 1] - a.a_hy;
-            let hz_z = c_hz[b + 1] - a.a_hz;
-
-            let r = if lw < target_width {
-                let total_y = ly + hz_y + extra_stretch;
-                if total_y > 0.0 {
-                    (target_width - lw) / total_y
-                } else if had_emergency {
-                    // After an emergency break, accept single-word lines
-                    // (no internal glue) with maximum badness so they
-                    // don't get merged with the next oversized word.
-                    6.0
-                } else {
-                    INF
-                }
-            } else if lw > target_width {
-                let total_z = lz + hz_z + extra_shrink;
-                if total_z > 0.0 {
-                    (target_width - lw) / total_z
-                } else {
-                    -INF
-                }
-            } else {
-                0.0
-            };
-
-            if r < -1.0 || (t == T_PEN && p[b] == -INF) {
-                dead.push(ai);
-            }
-            if r < -1.0 || r > 6.0 {
-                continue;
-            }
-
-            let bad = INF_BAD.min(100.0 * r.abs().powi(3));
-            let pen = if t == T_PEN { p[b] } else { 0.0 };
-
-            let mut dem = if pen >= 0.0 {
-                (LINE_PENALTY + bad + pen).powi(2)
-            } else if pen > -INF {
-                (LINE_PENALTY + bad).powi(2) - pen * pen
-            } else {
-                (LINE_PENALTY + bad).powi(2)
-            };
-
-            let fc = fitness_class(r);
-            let a_fit = a.fit;
-            if (fc as i8 - a_fit as i8).unsigned_abs() > 1 {
-                dem += FIT_DEM;
-            }
-            if sim_dem > 0.0 && (fc as i8 - a_fit as i8).unsigned_abs() > 0 {
-                dem += sim_dem;
-            }
-            if is_flagged && a.flagged {
-                dem += FLAG_DEM;
-            }
-
-            dem += a.dem;
-
-            let fc_idx = fc as usize;
-            if best4[fc_idx].node_idx < 0 || dem < best4[fc_idx].dem {
-                best4[fc_idx].node_idx = ni as i32;
-                best4[fc_idx].dem = dem;
-            }
-        }
-
-        for &di in dead.iter().rev() {
-            let ni = active[di] as i32;
-            // Prefer the node with the most recent break position so that
-            // emergency breaks produce the shortest possible overfull line.
-            if last_deactivated < 0 || nodes[ni as usize].pos > nodes[last_deactivated as usize].pos
-            {
-                last_deactivated = ni;
-            }
-            active.swap_remove(di);
-        }
-
-        let n_w = c_w[b + 1];
-        let n_y = c_y[b + 1];
-        let n_z = c_z[b + 1];
-        let n_hy = c_hy[b + 1];
-        let n_hz = c_hz[b + 1];
-
-        for bi in 0..4 {
-            if best4[bi].node_idx >= 0 {
-                let parent = &nodes[best4[bi].node_idx as usize];
-                let new_node = ActiveNode {
-                    pos: b as i32,
-                    line: parent.line + 1,
-                    fit: best4[bi].fit,
-                    a_w: n_w,
-                    a_y: n_y,
-                    a_z: n_z,
-                    a_hy: n_hy,
-                    a_hz: n_hz,
-                    dem: best4[bi].dem,
-                    prev: best4[bi].node_idx,
-                    flagged: is_flagged,
-                };
-                let idx = nodes.len();
-                nodes.push(new_node);
-                active.push(idx);
-            }
-        }
-
-        if active.is_empty() {
-            had_emergency = true;
-            let prev_line = if last_deactivated >= 0 {
-                nodes[last_deactivated as usize].line + 1
-            } else {
-                1
-            };
-            let emergency = ActiveNode {
-                pos: b as i32,
-                line: prev_line,
-                fit: 1,
-                a_w: n_w,
-                a_y: n_y,
-                a_z: n_z,
-                a_hy: n_hy,
-                a_hz: n_hz,
-                dem: 0.0,
-                prev: last_deactivated,
-                flagged: false,
-            };
-            let idx = nodes.len();
-            nodes.push(emergency);
-            active.push(idx);
-        }
-    }
-
-    let mut best_idx = active[0];
-    for &ai in &active[1..] {
-        if nodes[ai].dem < nodes[best_idx].dem {
-            best_idx = ai;
-        }
-    }
-
-    let mut result = Vec::new();
-    result.push(if had_emergency { 1 } else { 0 });
-
-    let mut breaks = Vec::new();
-    let mut cur = best_idx as i32;
-    while cur >= 0 {
-        let node = &nodes[cur as usize];
-        if node.pos >= 0 {
-            breaks.push(node.pos as u32);
-        }
-        cur = node.prev;
-    }
-    breaks.reverse();
-    result.extend(breaks);
-    result
+    // Keep the low-level numeric API and the text pipeline on one solver.
+    let items: Vec<_> = types
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| Item {
+            t,
+            w: w[i],
+            y: y[i],
+            z: z[i],
+            p: p[i],
+            f: f[i],
+            hy: hy[i],
+            hz: hz[i],
+            source_end: 0,
+            v: String::new(),
+        })
+        .collect();
+    let (breaks, emergency) =
+        kp_break_internal(&items, target_width, sim_dem, extra_stretch, extra_shrink);
+    std::iter::once(u32::from(emergency))
+        .chain(breaks.into_iter().map(|b| b as u32))
+        .collect()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -398,14 +188,20 @@ pub fn kp_break_pass(
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct LineOut {
+    natural_width: f64,
+    word_spacing: f64,
+    overfull: bool,
+    missing_glyphs: bool,
+    source_start: usize,
+    source_end: usize,
+    break_kind: &'static str,
     text: String,
     segments: Vec<String>,
     words: Vec<String>,
     widths: Vec<f64>,
-    #[serde(rename = "boxW")]
     box_w: f64,
-    #[serde(rename = "spaceWidth")]
     space_width: f64,
     last: bool,
     wdth: f64,
@@ -421,6 +217,7 @@ struct Item {
     hy: f64,
     hz: f64,
     v: String,
+    source_end: usize,
 }
 
 fn shape_word_advance_uncached(
@@ -430,77 +227,78 @@ fn shape_word_advance_uncached(
     text: &str,
     font_size_px: f64,
     features: &[Feature],
-) -> f64 {
-    let shaper = shaper_data.shaper(&font_ref).instance(instance).build();
-    let upem = shaper.units_per_em() as f64;
-    if upem == 0.0 {
-        return 0.0;
-    }
-    let mut buffer = UnicodeBuffer::new();
-    buffer.push_str(text);
-    buffer.guess_segment_properties();
-    let output = shaper.shape(buffer, features);
-    let advance: i32 = output.glyph_positions().iter().map(|p| p.x_advance).sum();
-    advance as f64 * font_size_px / upem
-}
-
-fn shape_cache_key(
-    text: &str,
-    font_size_px: f64,
-    liga: bool,
-    font_weight: f64,
-    opsz: f64,
-    ital: f64,
-    wdth: f64,
-    lang: &str,
-    dir: &str,
-) -> String {
-    format!(
-        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-        text, font_size_px, liga as u8, font_weight, opsz, ital, wdth, lang, dir
-    )
-}
-
-fn shape_word_advance(
-    font_ref: &FontRef,
-    shaper_data: &ShaperData,
-    instance: Option<&ShaperInstance>,
-    shape_cache: &mut HashMap<String, f64>,
-    text: &str,
-    font_size_px: f64,
-    features: &[Feature],
-    liga: bool,
-    font_weight: f64,
-    opsz: f64,
-    ital: f64,
-    wdth: f64,
     lang: &str,
     dir: &str,
 ) -> f64 {
-    let key = shape_cache_key(
-        text,
-        font_size_px,
-        liga,
-        font_weight,
-        opsz,
-        ital,
-        wdth,
-        lang,
-        dir,
-    );
-    if let Some(width) = shape_cache.get(&key) {
-        return *width;
-    }
-    let width = shape_word_advance_uncached(
+    measure_run(
         font_ref,
         shaper_data,
         instance,
         text,
         font_size_px,
         features,
-    );
-    shape_cache.insert(key, width);
-    width
+        lang,
+        dir,
+    )
+    .advance
+}
+
+#[derive(Clone, Copy)]
+struct Measurement {
+    advance: f64,
+    missing: bool,
+}
+
+fn measure_run(
+    font_ref: &FontRef,
+    shaper_data: &ShaperData,
+    instance: Option<&ShaperInstance>,
+    text: &str,
+    font_size_px: f64,
+    features: &[Feature],
+    lang: &str,
+    dir: &str,
+) -> Measurement {
+    let shaper = shaper_data.shaper(font_ref).instance(instance).build();
+    let upem = shaper.units_per_em() as f64;
+    if upem == 0.0 {
+        return Measurement {
+            advance: 0.0,
+            missing: true,
+        };
+    }
+    let mut buffer = UnicodeBuffer::new();
+    buffer.push_str(text);
+    if let Ok(language) = lang.parse() {
+        buffer.set_language(language);
+    }
+    match dir {
+        "ltr" => buffer.set_direction(Direction::LeftToRight),
+        "rtl" => buffer.set_direction(Direction::RightToLeft),
+        _ => {}
+    }
+    buffer.guess_segment_properties();
+    let output = shaper.shape(buffer, features);
+    let advance: i64 = output
+        .glyph_positions()
+        .iter()
+        .map(|p| i64::from(p.x_advance))
+        .sum();
+    Measurement {
+        advance: advance as f64 * font_size_px / upem,
+        missing: output.glyph_infos().iter().any(|info| info.glyph_id == 0),
+    }
+}
+
+// Cache hits borrow the text directly. Avoid formatting five floats and
+// allocating a composite string for every word on every resize.
+type ShapeStyle = ([u64; 5], bool);
+#[derive(Default)]
+struct ShapeCache {
+    runs: HashMap<ShapeStyle, HashMap<String, Measurement>>,
+    lang: String,
+    dir: String,
+    count: usize,
 }
 
 fn is_breakable_space(c: char) -> bool {
@@ -545,7 +343,7 @@ fn line_break_units(text: &str) -> Vec<&str> {
 struct ShapeEnv<'a> {
     font_ref: &'a FontRef<'a>,
     shaper_data: &'a ShaperData,
-    shape_cache: &'a mut HashMap<String, f64>,
+    shape_cache: &'a mut ShapeCache,
     font_size_px: f64,
     features: &'a [Feature],
     liga: bool,
@@ -558,22 +356,54 @@ struct ShapeEnv<'a> {
 
 impl ShapeEnv<'_> {
     fn shape(&mut self, instance: Option<&ShaperInstance>, text: &str, wdth: f64) -> f64 {
-        shape_word_advance(
+        self.metrics(instance, text, wdth).advance
+    }
+
+    fn metrics(&mut self, instance: Option<&ShaperInstance>, text: &str, wdth: f64) -> Measurement {
+        let style = (
+            [
+                self.font_size_px,
+                self.font_weight,
+                self.opsz,
+                self.ital,
+                wdth,
+            ]
+            .map(f64::to_bits),
+            self.liga,
+        );
+        let cache = &mut self.shape_cache;
+        if cache.lang != self.lang || cache.dir != self.dir {
+            cache.runs.clear();
+            cache.count = 0;
+            self.lang.clone_into(&mut cache.lang);
+            self.dir.clone_into(&mut cache.dir);
+        }
+        if let Some(m) = cache.runs.get(&style).and_then(|runs| runs.get(text)) {
+            return *m;
+        }
+        let measured = measure_run(
             self.font_ref,
             self.shaper_data,
             instance,
-            self.shape_cache,
             text,
             self.font_size_px,
             self.features,
-            self.liga,
-            self.font_weight,
-            self.opsz,
-            self.ital,
-            wdth,
             self.lang,
             self.dir,
-        )
+        );
+        if text.len() <= MAX_CACHE_KEY_BYTES {
+            if cache.count >= MAX_SHAPE_CACHE_ENTRIES {
+                cache.runs.clear();
+                cache.count = 0;
+            }
+            cache
+                .runs
+                .entry(style)
+                .or_default()
+                .insert(text.to_owned(), measured);
+            cache.count += 1;
+        }
+        measured
     }
 }
 
@@ -587,6 +417,7 @@ fn push_widow_penalty(items: &mut Vec<Item>) {
         f: 0,
         hy: 0.0,
         hz: 0.0,
+        source_end: 0,
         v: String::new(),
     });
 }
@@ -594,7 +425,6 @@ fn push_widow_penalty(items: &mut Vec<Item>) {
 fn push_box(
     items: &mut Vec<Item>,
     env: &mut ShapeEnv,
-    default_instance: Option<&ShaperInstance>,
     hz_min_instance: Option<&ShaperInstance>,
     hz_max_instance: Option<&ShaperInstance>,
     text: &str,
@@ -611,7 +441,6 @@ fn push_box(
         (0.0, 0.0)
     };
 
-    let _ = default_instance;
     items.push(Item {
         t: T_BOX,
         w: width,
@@ -621,6 +450,7 @@ fn push_box(
         f: 0,
         hy: hy_val,
         hz: hz_val,
+        source_end: 0,
         v: text.to_string(),
     });
 }
@@ -643,7 +473,6 @@ fn push_text_boxes(
         push_box(
             items,
             env,
-            default_instance,
             hz_min_instance,
             hz_max_instance,
             text,
@@ -661,7 +490,6 @@ fn push_text_boxes(
         push_box(
             items,
             env,
-            default_instance,
             hz_min_instance,
             hz_max_instance,
             text,
@@ -675,6 +503,7 @@ fn push_text_boxes(
 
     let full_width = env.shape(default_instance, text, 100.0);
     let mut prev_prefix_width = 0.0;
+    let mut prev_limits = (0.0, 0.0);
     let mut prefix = String::new();
 
     for (i, syllable) in syllables.iter().enumerate() {
@@ -685,18 +514,19 @@ fn push_text_boxes(
             env.shape(default_instance, &prefix, 100.0)
         };
         let width = (prefix_width - prev_prefix_width).max(0.0);
+        // Keep kerning and ligature context at all three widths. A sum of
+        // independently shaped syllables has a different advance.
         push_box(
-            items,
-            env,
-            default_instance,
-            hz_min_instance,
-            hz_max_instance,
-            syllable,
-            width,
-            hz_enabled,
-            hz_min,
-            hz_max,
+            items, env, None, None, syllable, width, false, hz_min, hz_max,
         );
+        if hz_enabled {
+            let min = env.shape(hz_min_instance, &prefix, hz_min);
+            let max = env.shape(hz_max_instance, &prefix, hz_max);
+            let item = items.last_mut().unwrap();
+            item.hy = (max - prev_limits.1 - width).max(0.0);
+            item.hz = (width - (min - prev_limits.0)).max(0.0);
+            prev_limits = (min, max);
+        }
 
         if i < syllables.len() - 1 {
             let prefix_hyphen_width = env.shape(default_instance, &format!("{prefix}-"), 100.0);
@@ -709,6 +539,7 @@ fn push_text_boxes(
                 f: 1,
                 hy: 0.0,
                 hz: 0.0,
+                source_end: 0,
                 v: String::new(),
             });
         }
@@ -716,17 +547,31 @@ fn push_text_boxes(
     }
 }
 
-/// `opsz` controls the optical-sizing variation axis.
-/// - `> 0.0` → set `opsz` to that value (matches CSS `font-variation-settings: 'opsz' N`)
-/// - `0.0`   → don't set `opsz` at all (matches CSS `font-optical-sizing: none`)
-///
-/// `ital` controls the italic/slant variation axis.
-/// - `> 0.0` → set `ital` to `1.0` (for fonts with a binary ital axis) or
-///   `slnt` to `-ital` (for fonts with a continuous slant axis)
-/// - `0.0`   → upright (default)
+fn axis_instance(font: &FontRef, weight: f64, opsz: f64, ital: f64, wdth: f64) -> ShaperInstance {
+    let mut axes = vec![
+        (Tag::new(b"wght"), weight as f32),
+        (Tag::new(b"wdth"), wdth as f32),
+    ];
+    if opsz > 0.0 {
+        axes.push((Tag::new(b"opsz"), opsz as f32));
+    }
+    if ital > 0.0 {
+        axes.push((Tag::new(b"ital"), 1.0));
+        axes.push((Tag::new(b"slnt"), -(ital as f32)));
+    }
+    ShaperInstance::from_variations(font, axes)
+}
+
+fn features(liga: bool) -> [Feature; 2] {
+    [
+        Feature::new(Tag::new(b"liga"), liga as u32, ..),
+        Feature::new(Tag::new(b"clig"), liga as u32, ..),
+    ]
+}
+
 fn build_items(
     text: &str,
-    shape_cache: &mut HashMap<String, f64>,
+    shape_cache: &mut ShapeCache,
     shaper_data: &ShaperData,
     font_ref: &FontRef,
     font_size_px: f64,
@@ -741,32 +586,11 @@ fn build_items(
     liga: bool,
 ) -> (Vec<Item>, f64) {
     let hz_enabled = hz_min > 0.0 && hz_max > 0.0;
-    let wdth_tag = Tag::new(b"wdth");
-
-    let liga_tag = Tag::new(b"liga");
-    let features = [Feature::new(liga_tag, if liga { 1 } else { 0 }, ..)];
-
-    // Build a shared set of "base" variation axes (wght, opsz, ital/slnt)
-    // that every shaper instance needs. Hz instances add wdth on top.
-    let mut base_vars: Vec<(Tag, f32)> = Vec::new();
-    base_vars.push((Tag::new(b"wght"), font_weight as f32));
-    if opsz > 0.0 {
-        base_vars.push((Tag::new(b"opsz"), opsz as f32));
-    }
-    if ital > 0.0 {
-        base_vars.push((Tag::new(b"ital"), 1.0f32));
-        base_vars.push((Tag::new(b"slnt"), -(ital as f32)));
-    }
-
-    let default_instance = if hz_enabled {
-        let mut vars = vec![(wdth_tag, 100.0f32)];
-        vars.extend_from_slice(&base_vars);
-        Some(ShaperInstance::from_variations(font_ref, vars))
-    } else if !base_vars.is_empty() {
-        Some(ShaperInstance::from_variations(font_ref, base_vars.clone()))
-    } else {
-        None
-    };
+    let features = features(liga);
+    let instance = |width| axis_instance(font_ref, font_weight, opsz, ital, width);
+    let default_instance = Some(instance(100.0));
+    let hz_min_instance = hz_enabled.then(|| instance(hz_min));
+    let hz_max_instance = hz_enabled.then(|| instance(hz_max));
 
     let mut env = ShapeEnv {
         font_ref,
@@ -784,44 +608,48 @@ fn build_items(
 
     let sp_w = env.shape(default_instance.as_ref(), " ", 100.0);
 
-    let hz_min_instance = if hz_enabled {
-        let mut vars = vec![(wdth_tag, hz_min as f32)];
-        vars.extend_from_slice(&base_vars);
-        Some(ShaperInstance::from_variations(font_ref, vars))
-    } else {
-        None
-    };
-    let hz_max_instance = if hz_enabled {
-        let mut vars = vec![(wdth_tag, hz_max as f32)];
-        vars.extend_from_slice(&base_vars);
-        Some(ShaperInstance::from_variations(font_ref, vars))
-    } else {
-        None
-    };
-
     let mut items: Vec<Item> = Vec::new();
 
     let units = line_break_units(text);
+    let mut cursor = 0;
     for (i, unit) in units.iter().enumerate() {
         let (content, trailing_space) = split_trailing_breakable_space(unit);
-        if !content.is_empty() {
+        let has_more = i + 1 < units.len();
+        let soft = content.ends_with('\u{00ad}') && trailing_space.is_empty() && has_more;
+        let visible = content.trim_end_matches('\u{00ad}');
+        let start = items.len();
+        if !visible.is_empty() {
             push_text_boxes(
                 &mut items,
                 &mut env,
                 default_instance.as_ref(),
                 hz_min_instance.as_ref(),
                 hz_max_instance.as_ref(),
-                content,
+                visible,
                 hz_enabled,
                 hz_min,
                 hz_max,
-                hyphenate,
+                hyphenate && !soft,
                 lang,
             );
         }
-
-        let has_more = i < units.len() - 1;
-        if !trailing_space.is_empty() && has_more {
+        let mut pos = cursor;
+        for it in &mut items[start..] {
+            pos += it.v.encode_utf16().count();
+            it.source_end = pos;
+        }
+        cursor += unit.encode_utf16().count();
+        if !has_more || items.is_empty() {
+            continue;
+        }
+        if !trailing_space.is_empty() {
+            if let Some(previous) = items
+                .last_mut()
+                .filter(|it| it.t == T_GLUE && !it.v.is_empty())
+            {
+                previous.source_end = cursor;
+                continue;
+            }
             if i == units.len() - 2 {
                 push_widow_penalty(&mut items);
             }
@@ -834,9 +662,25 @@ fn build_items(
                 f: 0,
                 hy: 0.0,
                 hz: 0.0,
+                source_end: cursor,
                 v: " ".to_string(),
             });
-        } else if has_more && !content.is_empty() {
+        } else if soft && !visible.is_empty() {
+            let width = env.shape(default_instance.as_ref(), &format!("{visible}-"), 100.0)
+                - env.shape(default_instance.as_ref(), visible, 100.0);
+            items.push(Item {
+                t: T_PEN,
+                w: width,
+                y: 0.0,
+                z: 0.0,
+                p: HYPHEN_PENALTY,
+                f: 2,
+                hy: 0.0,
+                hz: 0.0,
+                source_end: cursor,
+                v: String::new(),
+            });
+        } else if !visible.is_empty() {
             items.push(Item {
                 t: T_GLUE,
                 w: 0.0,
@@ -846,8 +690,14 @@ fn build_items(
                 f: 0,
                 hy: 0.0,
                 hz: 0.0,
+                source_end: cursor,
                 v: String::new(),
             });
+        }
+        for it in &mut items[start..] {
+            if it.source_end == 0 {
+                it.source_end = cursor;
+            }
         }
     }
 
@@ -860,6 +710,7 @@ fn build_items(
         f: 0,
         hy: 0.0,
         hz: 0.0,
+        source_end: 0,
         v: String::new(),
     });
     items.push(Item {
@@ -871,9 +722,11 @@ fn build_items(
         f: 0,
         hy: 0.0,
         hz: 0.0,
+        source_end: 0,
         v: String::new(),
     });
 
+    items.last_mut().unwrap().source_end = cursor;
     (items, sp_w)
 }
 
@@ -884,257 +737,156 @@ fn kp_break_internal(
     extra_stretch: f64,
     extra_shrink: f64,
 ) -> (Vec<usize>, bool) {
-    let n = items.len();
-    let mut had_emergency = false;
-
-    let mut c_w = vec![0.0f64; n + 1];
-    let mut c_y = vec![0.0f64; n + 1];
-    let mut c_z = vec![0.0f64; n + 1];
-    let mut c_hy = vec![0.0f64; n + 1];
-    let mut c_hz = vec![0.0f64; n + 1];
-
-    for i in 0..n {
-        let it = &items[i];
-        c_w[i + 1] = c_w[i]
-            + if it.t == T_BOX || it.t == T_GLUE {
-                it.w
-            } else {
-                0.0
-            };
-        c_y[i + 1] = c_y[i] + if it.t == T_GLUE { it.y } else { 0.0 };
-        c_z[i + 1] = c_z[i] + if it.t == T_GLUE { it.z } else { 0.0 };
-        c_hy[i + 1] = c_hy[i] + if it.t == T_BOX { it.hy } else { 0.0 };
-        c_hz[i + 1] = c_hz[i] + if it.t == T_BOX { it.hz } else { 0.0 };
+    // Prefix totals omit discretionary material. Its width only belongs to
+    // a line that takes that particular break.
+    let mut sums = Vec::with_capacity(items.len() + 1);
+    let mut sum = Totals::default();
+    sums.push(sum);
+    for item in items {
+        if item.t == T_BOX || item.t == T_GLUE {
+            sum.width += item.w;
+            sum.stretch += if item.t == T_BOX { item.hy } else { item.y };
+            sum.shrink += if item.t == T_BOX { item.hz } else { item.z };
+        }
+        sums.push(sum);
     }
-
-    let mut nodes: Vec<ActiveNode> = Vec::with_capacity(n);
-    nodes.push(ActiveNode {
-        pos: -1,
-        line: 0,
+    let mut nodes = vec![ActiveNode {
+        start: 0,
+        end: 0,
         fit: 1,
-        a_w: 0.0,
-        a_y: 0.0,
-        a_z: 0.0,
-        a_hy: 0.0,
-        a_hz: 0.0,
         dem: 0.0,
-        prev: -1,
+        prev: None,
         flagged: false,
-    });
-
-    let mut active: Vec<usize> = vec![0];
-    let mut last_deactivated: i32 = -1;
-
-    for b in 0..n {
-        let t = items[b].t;
-        if t == T_BOX {
+    }];
+    let mut active = vec![0];
+    let mut emergency = false;
+    for (b, item) in items.iter().enumerate() {
+        let forced = item.t == T_PEN && item.p <= -INF;
+        let fill = item.t == T_GLUE
+            && item.w == 0.0
+            && items
+                .get(b + 1)
+                .is_some_and(|next| next.t == T_PEN && next.p <= -INF);
+        if item.t == T_BOX
+            || (item.t == T_PEN && item.p >= INF)
+            || fill
+            || (item.t == T_GLUE && (b == 0 || items[b - 1].t != T_BOX))
+        {
             continue;
         }
-        if t == T_PEN && items[b].p >= INF {
-            continue;
-        }
-        if t == T_GLUE && (b == 0 || items[b - 1].t != T_BOX) {
-            continue;
-        }
 
-        let is_flagged = t == T_PEN && items[b].f != 0;
-
-        struct Best {
-            node_idx: i32,
-            dem: f64,
-            #[allow(dead_code)]
-            fit: u8,
-        }
-        let mut best4 = [
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 0,
-            },
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 1,
-            },
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 2,
-            },
-            Best {
-                node_idx: -1,
-                dem: 0.0,
-                fit: 3,
-            },
-        ];
-
-        let mut dead: Vec<usize> = Vec::new();
-
-        for ai in 0..active.len() {
-            let ni = active[ai];
-            let a = &nodes[ni];
-
-            let mut lw = c_w[b + 1] - a.a_w;
-            let mut ly = c_y[b + 1] - a.a_y;
-            let mut lz = c_z[b + 1] - a.a_z;
-
-            if t == T_GLUE {
-                lw -= items[b].w;
-                ly -= items[b].y;
-                lz -= items[b].z;
+        let penalty = if item.t == T_PEN { item.p } else { 0.0 };
+        let discretionary = if item.t == T_PEN { item.w } else { 0.0 };
+        let flagged = item.t == T_PEN && item.f != 0;
+        // Future cost depends on fitness and the break's flag. The latter
+        // is fixed here, so keep one least-cost predecessor per class.
+        let mut best = [None; 4];
+        let mut latest = active[0];
+        active.retain(|&idx| {
+            let from = &nodes[idx];
+            if from.start > nodes[latest].start
+                || (from.start == nodes[latest].start && from.dem < nodes[latest].dem)
+            {
+                latest = idx;
             }
-            if t == T_PEN {
-                lw += items[b].w;
-            }
-
-            let hz_y = c_hy[b + 1] - a.a_hy;
-            let hz_z = c_hz[b + 1] - a.a_hz;
-
-            let r = if lw < target_width {
-                let total_y = ly + hz_y + extra_stretch;
-                if total_y > 0.0 {
-                    (target_width - lw) / total_y
-                } else if had_emergency {
-                    // After an emergency break, accept single-word lines
-                    // (no internal glue) with maximum badness so they
-                    // don't get merged with the next oversized word.
-                    6.0
-                } else {
-                    INF
-                }
-            } else if lw > target_width {
-                let total_z = lz + hz_z + extra_shrink;
-                if total_z > 0.0 {
-                    (target_width - lw) / total_z
+            let start = sums[from.start];
+            let width = sums[b].width - start.width;
+            let shrink = sums[b].shrink - start.shrink + extra_shrink;
+            let stretch = sums[b].stretch - start.stretch + extra_stretch;
+            let slack = target_width - width - discretionary;
+            let r = if slack.abs() < 1e-7 {
+                0.0
+            } else if slack < 0.0 {
+                if shrink > 0.0 {
+                    slack / shrink
                 } else {
                     -INF
                 }
-            } else {
+            } else if forced {
                 0.0
-            };
-
-            if r < -1.0 || (t == T_PEN && items[b].p == -INF) {
-                dead.push(ai);
-            }
-            if r < -1.0 || r > 6.0 {
-                continue;
-            }
-
-            let bad = INF_BAD.min(100.0 * r.abs().powi(3));
-            let pen = if t == T_PEN { items[b].p } else { 0.0 };
-
-            let mut dem = if pen >= 0.0 {
-                (LINE_PENALTY + bad + pen).powi(2)
-            } else if pen > -INF {
-                (LINE_PENALTY + bad).powi(2) - pen * pen
+            } else if stretch > 0.0 {
+                slack / stretch
+            } else if emergency {
+                6.0
             } else {
-                (LINE_PENALTY + bad).powi(2)
+                INF
             };
 
-            let fc = fitness_class(r);
-            let a_fit = a.fit;
-            if (fc as i8 - a_fit as i8).unsigned_abs() > 1 {
-                dem += FIT_DEM;
+            if (-1.0..=6.0).contains(&r) {
+                let badness = (100.0 * r.abs().powi(3)).min(INF_BAD);
+                let base = LINE_PENALTY + badness;
+                let mut score = from.dem
+                    + if penalty >= 0.0 {
+                        (base + penalty).powi(2)
+                    } else if forced {
+                        base.powi(2)
+                    } else {
+                        base.powi(2) - penalty.powi(2)
+                    };
+                let fit = fitness_class(r);
+                if from.prev.is_some() && !forced {
+                    if fit.abs_diff(from.fit) > 1 {
+                        score += FIT_DEM;
+                    }
+                    if fit != from.fit {
+                        score += sim_dem.max(0.0);
+                    }
+                }
+                if flagged && from.flagged {
+                    score += FLAG_DEM;
+                }
+                let slot = &mut best[fit as usize];
+                if slot.is_none_or(|(_, cost)| score < cost) {
+                    *slot = Some((idx, score));
+                }
             }
-            if sim_dem > 0.0 && (fc as i8 - a_fit as i8).unsigned_abs() > 0 {
-                dem += sim_dem;
-            }
-            if is_flagged && a.flagged {
-                dem += FLAG_DEM;
-            }
+            // A hyphen that will vanish at the next opportunity must
+            // never cause early retirement of an otherwise viable path.
+            !forced && width - shrink <= target_width + 1e-7
+        });
 
-            dem += a.dem;
-
-            let fc_idx = fc as usize;
-            if best4[fc_idx].node_idx < 0 || dem < best4[fc_idx].dem {
-                best4[fc_idx].node_idx = ni as i32;
-                best4[fc_idx].dem = dem;
+        // Discard glue after a taken penalty (notably the widow penalty).
+        let mut start = b + 1;
+        while start < items.len() && items[start].t == T_GLUE {
+            start += 1;
+        }
+        for (fit, choice) in best.into_iter().enumerate() {
+            if let Some((prev, dem)) = choice {
+                active.push(nodes.len());
+                nodes.push(ActiveNode {
+                    start,
+                    end: b,
+                    fit: fit as u8,
+                    dem,
+                    prev: Some(prev),
+                    flagged,
+                });
             }
         }
-
-        for &di in dead.iter().rev() {
-            let ni = active[di] as i32;
-            // Prefer the node with the most recent break position so that
-            // emergency breaks produce the shortest possible overfull line.
-            if last_deactivated < 0 || nodes[ni as usize].pos > nodes[last_deactivated as usize].pos
-            {
-                last_deactivated = ni;
-            }
-            active.swap_remove(di);
-        }
-
-        let n_w = c_w[b + 1];
-        let n_y = c_y[b + 1];
-        let n_z = c_z[b + 1];
-        let n_hy = c_hy[b + 1];
-        let n_hz = c_hz[b + 1];
-
-        for bi in 0..4 {
-            if best4[bi].node_idx >= 0 {
-                let parent = &nodes[best4[bi].node_idx as usize];
-                let new_node = ActiveNode {
-                    pos: b as i32,
-                    line: parent.line + 1,
-                    fit: best4[bi].fit,
-                    a_w: n_w,
-                    a_y: n_y,
-                    a_z: n_z,
-                    a_hy: n_hy,
-                    a_hz: n_hz,
-                    dem: best4[bi].dem,
-                    prev: best4[bi].node_idx,
-                    flagged: is_flagged,
-                };
-                let idx = nodes.len();
-                nodes.push(new_node);
-                active.push(idx);
-            }
-        }
-
         if active.is_empty() {
-            had_emergency = true;
-            let prev_line = if last_deactivated >= 0 {
-                nodes[last_deactivated as usize].line + 1
-            } else {
-                1
-            };
-            let emergency = ActiveNode {
-                pos: b as i32,
-                line: prev_line,
+            emergency = true;
+            active.push(nodes.len());
+            nodes.push(ActiveNode {
+                start,
+                end: b,
                 fit: 1,
-                a_w: n_w,
-                a_y: n_y,
-                a_z: n_z,
-                a_hy: n_hy,
-                a_hz: n_hz,
-                dem: 0.0,
-                prev: last_deactivated,
-                flagged: false,
-            };
-            let idx = nodes.len();
-            nodes.push(emergency);
-            active.push(idx);
+                dem: nodes[latest].dem + INF_BAD.powi(2),
+                prev: Some(latest),
+                flagged,
+            });
         }
     }
-
-    let mut best_idx = active[0];
-    for &ai in &active[1..] {
-        if nodes[ai].dem < nodes[best_idx].dem {
-            best_idx = ai;
-        }
-    }
-
+    let mut idx = *active
+        .iter()
+        .min_by(|&&a, &&b| nodes[a].dem.total_cmp(&nodes[b].dem))
+        .unwrap();
     let mut breaks = Vec::new();
-    let mut cur = best_idx as i32;
-    while cur >= 0 {
-        let node = &nodes[cur as usize];
-        if node.pos >= 0 {
-            breaks.push(node.pos as usize);
-        }
-        cur = node.prev;
+    while let Some(prev) = nodes[idx].prev {
+        breaks.push(nodes[idx].end);
+        idx = prev;
     }
     breaks.reverse();
-    (breaks, had_emergency)
+    (breaks, emergency)
 }
 
 fn build_lines_from_items(
@@ -1145,161 +897,101 @@ fn build_lines_from_items(
     hz_min: f64,
     hz_max: f64,
 ) -> Vec<LineOut> {
-    let hz_enabled = hz_min > 0.0 && hz_max > 0.0;
-
-    struct RawLine {
-        text: String,
-        segments: Vec<String>,
-        words: Vec<String>,
-        widths: Vec<f64>,
-        box_w: f64,
-        visible_gaps: usize,
-    }
-
-    let mut raw_lines: Vec<RawLine> = Vec::new();
-
-    struct Segment {
-        start: usize,
-        end: usize,
-    }
-    let mut segments: Vec<Segment> = Vec::new();
-
-    let mut prev: i64 = -1;
-    for &brk in breaks {
-        let start = (prev + 1) as usize;
-        segments.push(Segment { start, end: brk });
-        prev = brk as i64;
-    }
-    segments.push(Segment {
-        start: (prev + 1) as usize,
-        end: items.len() - 1,
-    });
-
-    for seg in &segments {
-        let is_flagged_break =
-            seg.end < items.len() && items[seg.end].t == T_PEN && items[seg.end].f != 0;
-
+    let mut lines = Vec::with_capacity(breaks.len());
+    let mut start = 0;
+    let mut source_start = 0;
+    for &end in breaks {
+        let stop = &items[end];
         let mut text = String::new();
-        let mut line_segments: Vec<String> = Vec::new();
+        let mut segments: Vec<String> = Vec::new();
         let mut widths: Vec<f64> = Vec::new();
-        let mut box_w = 0.0;
-        let mut visible_gaps = 0usize;
-
-        for j in seg.start..=seg.end {
-            let it = &items[j];
-            if it.t == T_BOX {
-                text.push_str(&it.v);
-                line_segments.push(it.v.clone());
-                widths.push(it.w);
-                box_w += it.w;
-            } else if it.t == T_GLUE && j < seg.end && !it.v.is_empty() {
-                if !text.is_empty() {
+        let mut gaps = 0;
+        let (mut stretch, mut shrink) = (0.0, 0.0);
+        let (mut grow_axis, mut shrink_axis) = (0.0, 0.0);
+        let mut join = false;
+        for it in &items[start..end] {
+            match it.t {
+                T_BOX => {
                     text.push_str(&it.v);
-                    visible_gaps += 1;
+                    if join && !segments.is_empty() {
+                        segments.last_mut().unwrap().push_str(&it.v);
+                        *widths.last_mut().unwrap() += it.w;
+                    } else {
+                        segments.push(it.v.clone());
+                        widths.push(it.w);
+                    }
+                    join = false;
+                    grow_axis += it.hy;
+                    shrink_axis += it.hz;
                 }
+                T_GLUE => {
+                    if !text.is_empty() && !it.v.is_empty() {
+                        text.push_str(&it.v);
+                        gaps += 1;
+                    }
+                    stretch += it.y;
+                    shrink += it.z;
+                }
+                _ => join = it.f != 0,
             }
         }
-        if is_flagged_break && !text.is_empty() {
+        start = end + 1;
+        while start < items.len() && items[start].t == T_GLUE {
+            start += 1;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let last = stop.t == T_PEN && stop.p <= -INF;
+        let break_kind = if last {
+            "end"
+        } else if stop.f != 0 {
             text.push('-');
-            if let Some(last) = line_segments.last_mut() {
-                last.push('-');
-            }
-            if let Some(last_width) = widths.last_mut() {
-                *last_width += items[seg.end].w;
-            }
-            box_w += items[seg.end].w;
-        }
-
-        if !text.is_empty() {
-            let words = text.split_whitespace().map(str::to_string).collect();
-            raw_lines.push(RawLine {
-                text,
-                segments: line_segments,
-                words,
-                widths,
-                box_w,
-                visible_gaps,
-            });
-        }
-    }
-
-    let total = raw_lines.len();
-    raw_lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, rl)| {
-            let is_last = i == total - 1;
-            let wdth = if !hz_enabled || is_last || rl.segments.len() <= 1 {
-                100.0
+            segments.last_mut().unwrap().push('-');
+            *widths.last_mut().unwrap() += stop.w;
+            if stop.f == 2 {
+                "soft-hyphen"
             } else {
-                let seg = &segments[i];
-                let mut glue_y = 0.0;
-                let mut glue_z = 0.0;
-                let mut hz_y = 0.0;
-                let mut hz_z = 0.0;
-                for j in seg.start..=seg.end {
-                    let it = &items[j];
-                    if it.t == T_GLUE && j < seg.end {
-                        glue_y += it.y;
-                        glue_z += it.z;
-                    }
-                    if it.t == T_BOX {
-                        hz_y += it.hy;
-                        hz_z += it.hz;
-                    }
-                }
-
-                let natural = rl.box_w + space_width * rl.visible_gaps as f64;
-                let slack = line_width - natural;
-
-                if slack.abs() < 0.5 || (hz_y == 0.0 && hz_z == 0.0) {
-                    100.0
-                } else {
-                    let hz_fraction = if slack > 0.0 {
-                        let total_y = glue_y + hz_y;
-                        if total_y > 0.0 {
-                            hz_y / total_y
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        let total_z = glue_z + hz_z;
-                        if total_z > 0.0 {
-                            hz_z / total_z
-                        } else {
-                            0.0
-                        }
-                    };
-
-                    let hz_px = slack * hz_fraction;
-                    let total_box_w = rl.box_w;
-                    if total_box_w < 0.01 {
-                        100.0
-                    } else {
-                        let pct_change = hz_px / total_box_w;
-                        let w = if pct_change > 0.0 {
-                            100.0 + (pct_change * (hz_max - 100.0)) / HZ_TARGET_PCT
-                        } else {
-                            100.0 + (pct_change * (100.0 - hz_min)) / HZ_TARGET_PCT
-                        };
-                        let w = w.max(hz_min).min(hz_max);
-                        (w * 10.0).round() / 10.0
-                    }
-                }
-            };
-
-            LineOut {
-                text: rl.text,
-                segments: rl.segments,
-                words: rl.words,
-                widths: rl.widths,
-                box_w: rl.box_w,
-                space_width,
-                last: is_last,
-                wdth,
+                "hyphen"
             }
-        })
-        .collect()
+        } else if stop.v.is_empty() && stop.t == T_GLUE {
+            "opportunity"
+        } else {
+            "space"
+        };
+
+        let box_w = widths.iter().sum::<f64>();
+        let natural_width = box_w + gaps as f64 * space_width;
+        // Allocate adjustment proportionally to measured glue and axis
+        // capacities. Fonts can have very different wdth response curves.
+        let slack = line_width - natural_width;
+        let wdth = if slack < 0.0 && shrink_axis > 0.0 {
+            100.0 - (100.0 - hz_min) * (-slack / (shrink_axis + shrink)).min(1.0)
+        } else if !last && slack > 0.0 && grow_axis > 0.0 {
+            100.0 + (hz_max - 100.0) * (slack / (grow_axis + stretch)).min(1.0)
+        } else {
+            100.0
+        };
+        lines.push(LineOut {
+            words: text.split_whitespace().map(str::to_string).collect(),
+            text,
+            segments,
+            widths,
+            box_w,
+            space_width,
+            last,
+            wdth,
+            natural_width,
+            word_spacing: 0.0,
+            overfull: false,
+            missing_glyphs: false,
+            break_kind,
+            source_start,
+            source_end: stop.source_end,
+        });
+        source_start = stop.source_end;
+    }
+    lines
 }
 
 /// Unified pipeline: text + font bytes in, Line[] out.
@@ -1322,9 +1014,10 @@ pub fn layout_paragraph(
     opsz: f64,
     ital: f64,
 ) -> JsValue {
-    let mut shape_cache = HashMap::new();
+    let mut shape_cache = ShapeCache::default();
     layout_paragraph_impl(
         font_data,
+        None,
         &mut shape_cache,
         font_size_px,
         text,
@@ -1368,6 +1061,7 @@ pub fn layout_paragraph_for_font(
         };
         layout_paragraph_impl(
             &entry.data,
+            entry.shaper.as_ref(),
             &mut entry.shape_cache,
             font_size_px,
             text,
@@ -1389,7 +1083,8 @@ pub fn layout_paragraph_for_font(
 
 fn layout_paragraph_impl(
     font_data: &[u8],
-    shape_cache: &mut HashMap<String, f64>,
+    cached_shaper: Option<&ShaperData>,
+    shape_cache: &mut ShapeCache,
     font_size_px: f64,
     text: &str,
     line_width: f64,
@@ -1410,173 +1105,173 @@ fn layout_paragraph_impl(
         Ok(f) => f,
         Err(_) => return serde_wasm_bindgen::to_value(&Vec::<LineOut>::new()).unwrap(),
     };
-    let shaper_data = ShaperData::new(&font_ref);
-
-    if text.trim().is_empty() {
+    let local;
+    let shaper_data = match cached_shaper {
+        Some(data) => data,
+        None => {
+            local = ShaperData::new(&font_ref);
+            &local
+        }
+    };
+    let mut lines = Vec::new();
+    if !(line_width > 0.0
+        && line_width.is_finite()
+        && font_size_px > 0.0
+        && font_size_px.is_finite())
+        || text.is_empty()
+    {
         return serde_wasm_bindgen::to_value(&Vec::<LineOut>::new()).unwrap();
     }
-
-    let (items, sp_w) = build_items(
-        text,
+    let (hz_min, hz_max) =
+        if hz_min > 0.0 && hz_min <= 100.0 && hz_max >= 100.0 && hz_max.is_finite() {
+            (hz_min, hz_max)
+        } else {
+            (0.0, 0.0)
+        };
+    let features = features(liga);
+    let mut env = ShapeEnv {
+        font_ref: &font_ref,
+        shaper_data,
         shape_cache,
-        &shaper_data,
-        &font_ref,
         font_size_px,
+        features: &features,
+        liga,
         font_weight,
         opsz,
         ital,
-        hz_min,
-        hz_max,
-        hyphenate,
         lang,
         dir,
-        liga,
-    );
-
-    let (breaks, had_emergency) = kp_break_internal(&items, line_width, sim_dem, 0.0, 0.0);
-
-    let final_breaks = if had_emergency {
-        let (b2, _) = kp_break_internal(&items, line_width, sim_dem, line_width * 0.5, 0.0);
-        b2
-    } else {
-        breaks
     };
-
-    let mut lines = build_lines_from_items(&items, &final_breaks, sp_w, line_width, hz_min, hz_max);
-
-    // Post-process Hz lines: verify that the computed wdth actually fits
-    // by re-measuring at the assigned wdth value. The wdth computation in
-    // build_lines_from_items uses linear interpolation between wdth=100
-    // and wdth=hz_min, but fonts can have nonlinear wdth response curves.
-    // This catches the linearization error by measuring at the actual wdth.
-    let hz_enabled = hz_min > 0.0 && hz_max > 0.0;
-    if hz_enabled {
-        let wdth_tag = Tag::new(b"wdth");
-        let liga_tag = Tag::new(b"liga");
-        let features = [Feature::new(liga_tag, if liga { 1 } else { 0 }, ..)];
-
-        let mut base_vars: Vec<(Tag, f32)> = Vec::new();
-        base_vars.push((Tag::new(b"wght"), font_weight as f32));
-        if opsz > 0.0 {
-            base_vars.push((Tag::new(b"opsz"), opsz as f32));
+    // Mandatory boundaries are independent optimization problems. UTF-16
+    // offsets partition the original JS string including discarded separators.
+    let mut offset = 0;
+    let mut rest = text;
+    loop {
+        let split = rest.find([
+            '\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ]);
+        let (part, after) = rest.split_at(split.unwrap_or(rest.len()));
+        let separator = if after.starts_with("\r\n") {
+            2
+        } else {
+            after.chars().next().map_or(0, char::len_utf8)
+        };
+        let next_offset =
+            offset + part.encode_utf16().count() + after[..separator].encode_utf16().count();
+        let (items, space_width) = build_items(
+            part,
+            env.shape_cache,
+            shaper_data,
+            &font_ref,
+            font_size_px,
+            font_weight,
+            opsz,
+            ital,
+            hz_min,
+            hz_max,
+            hyphenate,
+            lang,
+            dir,
+            liga,
+        );
+        let (mut breaks, emergency) = kp_break_internal(&items, line_width, sim_dem, 0.0, 0.0);
+        if emergency {
+            breaks = kp_break_internal(&items, line_width, sim_dem, line_width * 0.5, 0.0).0;
         }
-        if ital > 0.0 {
-            base_vars.push((Tag::new(b"ital"), 1.0f32));
-            base_vars.push((Tag::new(b"slnt"), -(ital as f32)));
+        let mut part_lines =
+            build_lines_from_items(&items, &breaks, space_width, line_width, hz_min, hz_max);
+        if part_lines.is_empty() && (split.is_some() || offset != 0) {
+            part_lines.push(LineOut {
+                natural_width: 0.0,
+                word_spacing: 0.0,
+                overfull: false,
+                missing_glyphs: false,
+                text: String::new(),
+                words: vec![],
+                segments: vec![],
+                widths: vec![],
+                space_width,
+                box_w: 0.0,
+                wdth: 100.0,
+                last: true,
+                break_kind: "end",
+                source_start: 0,
+                source_end: 0,
+            });
         }
-
-        for line in &mut lines {
-            if line.last || (line.wdth - 100.0).abs() < 0.1 || line.segments.len() <= 1 {
-                continue;
-            }
-
-            let mut vars = vec![(wdth_tag, line.wdth as f32)];
-            vars.extend_from_slice(&base_vars);
-            let instance = ShaperInstance::from_variations(&font_ref, vars);
-
-            let mut measured_box_w = 0.0;
-            for segment in &line.segments {
-                measured_box_w += shape_word_advance(
-                    &font_ref,
-                    &shaper_data,
-                    Some(&instance),
-                    shape_cache,
-                    segment,
-                    font_size_px,
-                    &features,
-                    liga,
-                    font_weight,
-                    opsz,
-                    ital,
-                    line.wdth,
-                    lang,
-                    dir,
-                );
-            }
-            let measured_sp_w = shape_word_advance(
-                &font_ref,
-                &shaper_data,
-                Some(&instance),
-                shape_cache,
-                " ",
-                font_size_px,
-                &features,
-                liga,
-                font_weight,
-                opsz,
-                ital,
-                line.wdth,
-                lang,
-                dir,
-            );
-            let gaps = line.text.matches(' ').count() as f64;
-            let measured_natural = measured_box_w + measured_sp_w * gaps;
-
-            if measured_natural <= line_width {
-                continue; // fits fine
-            }
-
-            // The line is overfull at the computed wdth.
-            // Binary-search for a wdth that makes it fit.
-            let mut lo = hz_min;
-            let mut hi = line.wdth;
-            for _ in 0..10 {
-                let mid = (lo + hi) / 2.0;
-                let mut mid_vars = vec![(wdth_tag, mid as f32)];
-                mid_vars.extend_from_slice(&base_vars);
-                let mid_inst = ShaperInstance::from_variations(&font_ref, mid_vars);
-
-                let mut mid_w = 0.0;
-                for segment in &line.segments {
-                    mid_w += shape_word_advance(
-                        &font_ref,
-                        &shaper_data,
-                        Some(&mid_inst),
-                        shape_cache,
-                        segment,
-                        font_size_px,
-                        &features,
-                        liga,
-                        font_weight,
-                        opsz,
-                        ital,
-                        mid,
-                        lang,
-                        dir,
-                    );
-                }
-                let mid_sp = shape_word_advance(
-                    &font_ref,
-                    &shaper_data,
-                    Some(&mid_inst),
-                    shape_cache,
-                    " ",
-                    font_size_px,
-                    &features,
-                    liga,
-                    font_weight,
-                    opsz,
-                    ital,
-                    mid,
-                    lang,
-                    dir,
-                );
-                let mid_nat = mid_w + mid_sp * gaps;
-
-                if mid_nat > line_width {
-                    hi = mid; // need more compression
-                } else {
-                    lo = mid; // sufficient or over-compressed
+        for line in &mut part_lines {
+            line.source_start += offset;
+            line.source_end += offset;
+            if line.last {
+                line.source_end = next_offset;
+                if split.is_some() {
+                    line.break_kind = "hard";
+                    line.last = false;
                 }
             }
-
-            // Use the lower bound (more compressed), which is guaranteed to fit
-            let new_wdth = (lo * 10.0).round() / 10.0;
-            line.wdth = new_wdth.max(hz_min).min(100.0);
+            if !line.text.is_empty() {
+                finish_line(line, &mut env, line_width, hz_min);
+            }
         }
+        lines.extend(part_lines);
+        if split.is_none() {
+            break;
+        }
+        offset = next_offset;
+        rest = &after[separator..];
     }
-
     serde_wasm_bindgen::to_value(&lines).unwrap()
+}
+
+fn finish_line(line: &mut LineOut, env: &mut ShapeEnv, target: f64, hz_min: f64) {
+    // CSS word-spacing also affects NBSP. Its advance is already part of
+    // boxW, so count it only for distributing the final adjustment.
+    let gaps = line.text.matches([' ', '\u{00a0}']).count() as f64;
+    let (font, weight, opsz, ital) = (env.font_ref, env.font_weight, env.opsz, env.ital);
+    let measure = |env: &mut ShapeEnv, wdth| {
+        let instance = axis_instance(font, weight, opsz, ital, wdth);
+        let natural = env.metrics(Some(&instance), &line.text, wdth);
+        let space = env.shape(Some(&instance), " ", wdth);
+        (natural.advance, space, instance, natural.missing)
+    };
+    let mut result = measure(env, line.wdth);
+    // Check the actual response, including kerning across syllables and
+    // width-dependent spaces. Search only when the glue budget is exhausted.
+    let fits =
+        |natural: f64, space: f64| natural - gaps * space * SPACE_SHRINK_RATIO <= target + 1e-6;
+    if !fits(result.0, result.1) && hz_min > 0.0 && line.wdth > hz_min {
+        let (mut lo, mut hi) = (hz_min, line.wdth);
+        result = measure(env, lo);
+        if fits(result.0, result.1) {
+            for _ in 0..10 {
+                if hi - lo < 0.01 {
+                    break;
+                }
+                let mid = (hi + lo) * 0.5;
+                let candidate = measure(env, mid);
+                if fits(candidate.0, candidate.1) {
+                    lo = mid;
+                    result = candidate;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        line.wdth = lo;
+    }
+    let (natural, space, instance, missing) = result;
+    line.missing_glyphs = missing;
+    line.natural_width = natural;
+    line.space_width = space;
+    line.box_w = 0.0;
+    for (segment, width) in line.segments.iter().zip(&mut line.widths) {
+        *width = env.shape(Some(&instance), segment, line.wdth);
+        line.box_w += *width;
+    }
+    if gaps > 0.0 {
+        line.word_spacing = ((target - natural) / gaps).clamp(-space * SPACE_SHRINK_RATIO, 0.0);
+    }
+    line.overfull = natural + line.word_spacing * gaps > target + 0.1;
 }
 
 /// Measure a single word using harfrust. Useful for validation/debugging.
@@ -1599,42 +1294,14 @@ pub fn measure_word_width(
         Err(_) => return 0.0,
     };
     let shaper_data = ShaperData::new(&font_ref);
-    let liga_tag = Tag::new(b"liga");
-    let features = [Feature::new(liga_tag, if liga { 1 } else { 0 }, ..)];
-
-    let mut vars: Vec<(Tag, f32)> = Vec::new();
-    vars.push((Tag::new(b"wght"), font_weight as f32));
-    if opsz > 0.0 {
-        vars.push((Tag::new(b"opsz"), opsz as f32));
-    }
-    if ital > 0.0 {
-        vars.push((Tag::new(b"ital"), 1.0f32));
-        vars.push((Tag::new(b"slnt"), -(ital as f32)));
-    }
-    if (wdth - 100.0).abs() > 0.01 {
-        vars.push((Tag::new(b"wdth"), wdth as f32));
-    }
-
-    let instance = if vars.is_empty() {
-        None
-    } else {
-        Some(ShaperInstance::from_variations(&font_ref, vars))
-    };
-
-    let mut shape_cache = HashMap::new();
-    shape_word_advance(
+    let instance = axis_instance(&font_ref, font_weight, opsz, ital, wdth);
+    shape_word_advance_uncached(
         &font_ref,
         &shaper_data,
-        instance.as_ref(),
-        &mut shape_cache,
+        Some(&instance),
         text,
         font_size_px,
-        &features,
-        liga,
-        font_weight,
-        opsz,
-        ital,
-        wdth,
+        &features(liga),
         "und",
         "auto",
     )
@@ -1686,8 +1353,16 @@ mod tests {
         let liga_tag = Tag::new(b"liga");
         let features = [Feature::new(liga_tag, 1, ..)];
 
-        let w =
-            shape_word_advance_uncached(&font_ref, &shaper_data, None, "Hello", 16.0, &features);
+        let w = shape_word_advance_uncached(
+            &font_ref,
+            &shaper_data,
+            None,
+            "Hello",
+            16.0,
+            &features,
+            "en",
+            "auto",
+        );
         assert!(w > 0.0, "Expected positive width, got {w}");
     }
 
@@ -1698,7 +1373,16 @@ mod tests {
         let liga_tag = Tag::new(b"liga");
         let features = [Feature::new(liga_tag, 1, ..)];
 
-        let w = shape_word_advance_uncached(&font_ref, &shaper_data, None, "", 16.0, &features);
+        let w = shape_word_advance_uncached(
+            &font_ref,
+            &shaper_data,
+            None,
+            "",
+            16.0,
+            &features,
+            "en",
+            "auto",
+        );
         assert_eq!(w, 0.0);
     }
 
@@ -1709,10 +1393,26 @@ mod tests {
         let liga_tag = Tag::new(b"liga");
         let features = [Feature::new(liga_tag, 1, ..)];
 
-        let w16 =
-            shape_word_advance_uncached(&font_ref, &shaper_data, None, "test", 16.0, &features);
-        let w32 =
-            shape_word_advance_uncached(&font_ref, &shaper_data, None, "test", 32.0, &features);
+        let w16 = shape_word_advance_uncached(
+            &font_ref,
+            &shaper_data,
+            None,
+            "test",
+            16.0,
+            &features,
+            "en",
+            "auto",
+        );
+        let w32 = shape_word_advance_uncached(
+            &font_ref,
+            &shaper_data,
+            None,
+            "test",
+            32.0,
+            &features,
+            "en",
+            "auto",
+        );
         let ratio = w32 / w16;
         assert!(
             (ratio - 2.0).abs() < 0.01,
@@ -1731,7 +1431,16 @@ mod tests {
         let w = bad_font
             .ok()
             .map(|bad_ref| {
-                shape_word_advance_uncached(&bad_ref, &shaper_data, None, "Hello", 16.0, &features)
+                shape_word_advance_uncached(
+                    &bad_ref,
+                    &shaper_data,
+                    None,
+                    "Hello",
+                    16.0,
+                    &features,
+                    "en",
+                    "auto",
+                )
             })
             .unwrap_or(0.0);
         assert_eq!(w, 0.0);
@@ -1758,7 +1467,7 @@ mod tests {
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
         let text = words.join(" ");
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
         build_items(
             &text,
             &mut shape_cache,
@@ -1857,7 +1566,7 @@ mod tests {
         let shaper_data = ShaperData::new(&font_ref);
         // DM Mono is not a variable-width font, so hz values will be 0.
         // This tests the code path; real Hz fonts would produce non-zero values.
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
         let (items, _) = build_items(
             "Hello world",
             &mut shape_cache,
@@ -1893,7 +1602,7 @@ mod tests {
         load_test_tries();
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
         let (items, _) = build_items(
             "Hello\u{00A0}world test",
             &mut shape_cache,
@@ -1926,7 +1635,7 @@ mod tests {
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
         let text = words.join(" ");
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
         build_items(
             &text,
             &mut shape_cache,
@@ -1943,6 +1652,153 @@ mod tests {
             "auto",
             true,
         )
+    }
+
+    // Independent exhaustive oracle for short constant-width paragraphs.
+    // Recompute each candidate from its items, without active nodes, prefix
+    // sums, fitness-state pruning or the production path reconstruction.
+    fn score(items: &[Item], breaks: &[usize], target: f64, similarity: f64) -> f64 {
+        let mut total = 0.0;
+        let mut begin = 0;
+        let mut previous: Option<u8> = None;
+        let mut flagged = false;
+        for &end in breaks {
+            let stop = &items[end];
+            let mut width = 0.0;
+            let mut stretch = 0.0;
+            let mut shrink = 0.0;
+            for item in &items[begin..end] {
+                if item.t != T_PEN {
+                    width += item.w;
+                    stretch += item.y + item.hy;
+                    shrink += item.z + item.hz;
+                }
+            }
+            let mut penalty = 0.0;
+            if stop.t == T_PEN {
+                width += stop.w;
+                penalty = stop.p.max(0.0);
+            }
+            let slack = target - width;
+            let last = end == items.len() - 1;
+            let ratio = if slack == 0.0 || (last && slack > 0.0) {
+                0.0
+            } else if slack < 0.0 {
+                slack / shrink
+            } else {
+                slack / stretch
+            };
+            if !(-1.0..=6.0).contains(&ratio) {
+                return f64::INFINITY;
+            }
+            let fitness = fitness_class(ratio);
+            total += (10.0 + (100.0 * ratio.abs().powi(3)).min(10000.0) + penalty).powi(2);
+            if let Some(prev) = previous {
+                if !last && prev != fitness {
+                    total += similarity;
+                    if prev.abs_diff(fitness) > 1 {
+                        total += 3000.0;
+                    }
+                }
+            }
+            if flagged && stop.f != 0 {
+                total += 3000.0;
+            }
+            previous = Some(fitness);
+            flagged = stop.f != 0;
+            begin = end + 1;
+            while begin < items.len() && items[begin].t == T_GLUE {
+                begin += 1;
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn optimal_paths_match_exhaustive_search() {
+        let mut feasible = 0;
+        for seed in 0..16 {
+            let (mut items, _) = make_items(&["a", "b", "c", "d", "e", "f", "g", "h"], false);
+            for (i, item) in items.iter_mut().enumerate() {
+                if item.t == T_BOX {
+                    item.w = (9 + (i * 13 + seed * 7) % 23) as f64;
+                    item.hy = (seed % 3) as f64;
+                    item.hz = (seed % 2) as f64;
+                } else if item.t == T_GLUE && item.w > 0.0 {
+                    item.w = 6.0;
+                    item.y = 5.0;
+                    item.z = 2.0;
+                    if (i + seed) % 5 == 0 {
+                        item.t = T_PEN;
+                        item.w = 5.0;
+                        item.p = 50.0;
+                        item.f = 1;
+                        item.y = 0.0;
+                        item.z = 0.0;
+                    }
+                }
+            }
+            let choices: Vec<_> = (1..items.len() - 2)
+                .filter(|&i| {
+                    items[i].t == T_PEN || (items[i].t == T_GLUE && items[i - 1].t == T_BOX)
+                })
+                .collect();
+            for target in (46..=134).step_by(4) {
+                for similarity in [0.0, 2000.0] {
+                    let target = target as f64;
+                    let mut minimum = f64::INFINITY;
+                    for mask in 0..(1 << choices.len()) {
+                        let mut path: Vec<_> = choices
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &end)| (mask & (1 << i) != 0).then_some(end))
+                            .collect();
+                        path.push(items.len() - 1);
+                        minimum = minimum.min(score(&items, &path, target, similarity));
+                    }
+                    if minimum.is_finite() {
+                        feasible += 1;
+                        let (path, emergency) =
+                            kp_break_internal(&items, target, similarity, 0.0, 0.0);
+                        let actual = score(&items, &path, target, similarity);
+                        assert!(!emergency && (actual-minimum).abs() < 1e-5,
+                            "seed={seed} width={target} similarity={similarity} path={path:?} actual={actual} optimal={minimum}");
+                    }
+                }
+            }
+        }
+        assert!(feasible > 400);
+    }
+
+    #[test]
+    fn an_unused_hyphen_must_not_retire_the_path() {
+        // A 98 px word fits the measure. Inserting a 7 px hyphen after
+        // its first 96 px would overflow. The forced end must remain reachable.
+        let result = kp_break_pass(
+            &[T_BOX, T_PEN, T_BOX, T_GLUE, T_PEN],
+            &[96.0, 7.0, 2.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0, 1e7, 0.0],
+            &[0.0; 5],
+            &[0.0, 50.0, 0.0, 0.0, -INF],
+            &[0, 1, 0, 0, 0],
+            &[0.0; 5],
+            &[0.0; 5],
+            100.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(result, vec![0, 4]);
+    }
+
+    #[test]
+    fn breaking_at_a_widow_penalty_discards_the_following_space() {
+        let (mut items, _) = make_items(&["one", "two"], false);
+        items[0].w = 80.0;
+        items[3].w = 80.0;
+        let (breaks, emergency) = kp_break_internal(&items, 80.0, 0.0, 0.0, 0.0);
+        assert!(!emergency);
+        assert_eq!(breaks, vec![1, 5]);
     }
 
     #[test]
@@ -2068,7 +1924,7 @@ mod tests {
         let words: Vec<&str> = text.split_whitespace().collect();
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
@@ -2121,7 +1977,7 @@ mod tests {
         let text = "Extraordinary accomplishments require extraordinary dedication";
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
@@ -2159,7 +2015,7 @@ mod tests {
         let text = "漢字仮名交じり文漢字仮名交じり文";
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
@@ -2249,7 +2105,7 @@ mod tests {
         let text = "Incomprehensibilities characterize antidisestablishmentarianism";
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
@@ -2289,7 +2145,7 @@ mod tests {
         load_test_tries();
         let font_ref = FontRef::new(TEST_FONT).unwrap();
         let shaper_data = ShaperData::new(&font_ref);
-        let mut shape_cache = HashMap::new();
+        let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             "",

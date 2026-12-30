@@ -18,7 +18,7 @@ impl Apply for PairPosFormat1<'_> {
 
         let first_glyph_coverage_index = match external_cache {
             SubtableExternalCache::PairPosFormat1Cache(cache) => coverage_index_cached(
-                |gid| self.coverage().ok()?.get(gid),
+                |gid| coverage_index(self.coverage(), gid),
                 first_glyph,
                 &cache.coverage,
             )?,
@@ -155,7 +155,7 @@ impl Apply for PairPosFormat2<'_> {
         let first_glyph = ctx.buffer.cur(0).as_glyph();
         match external_cache {
             SubtableExternalCache::PairPosFormat2Cache(cache) => coverage_index_cached(
-                |gid| self.coverage().ok()?.get(gid),
+                |gid| coverage_index(self.coverage(), gid),
                 first_glyph,
                 &cache.coverage,
             )?,

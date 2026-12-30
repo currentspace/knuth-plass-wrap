@@ -157,7 +157,7 @@ impl Apply for LigatureSubstFormat1<'_> {
         let (index, seconds) = match external_cache {
             SubtableExternalCache::LigatureSubstFormat1Cache(cache) => (
                 coverage_index_cached(
-                    |gid| self.coverage().ok()?.get(gid),
+                    |gid| coverage_index(self.coverage(), gid),
                     glyph,
                     &cache.coverage,
                 )?,

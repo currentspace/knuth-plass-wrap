@@ -190,14 +190,16 @@ impl<'a> OtTables<'a> {
         self.gdef
             .classes
             .as_ref()
-            .map_or(0, |class_def| class_def.get(glyph_id))
+            .and_then(|class_def| class_def.get(glyph_id).try_into().ok())
+            .unwrap_or_default()
     }
 
     pub fn glyph_mark_attachment_class(&self, glyph_id: u32) -> u16 {
         self.gdef
             .mark_classes
             .as_ref()
-            .map_or(0, |class_def| class_def.get(glyph_id))
+            .and_then(|class_def| class_def.get(glyph_id).try_into().ok())
+            .unwrap_or_default()
     }
 
     pub(crate) fn glyph_props(&self, glyph: GlyphId) -> u16 {
@@ -286,7 +288,8 @@ impl<'a> OtTables<'a> {
                         },
                         self.coords,
                     )
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .to_i32(),
                 _ => 0,
             };
             x += delta(anchor.x_device());
@@ -511,7 +514,7 @@ impl<'a> LayoutTable<'a> {
 }
 
 fn coverage_index(coverage: Result<CoverageTable, ReadError>, gid: GlyphId) -> Option<u16> {
-    coverage.ok().and_then(|coverage| coverage.get(gid))
+    coverage.ok()?.get(gid)?.try_into().ok()
 }
 
 fn coverage_index_cached(
@@ -568,7 +571,8 @@ fn covered(coverage: Result<CoverageTable, ReadError>, gid: GlyphId) -> bool {
 
 fn glyph_class(class_def: Result<ClassDef, ReadError>, gid: GlyphId) -> u16 {
     class_def
-        .map(|class_def| class_def.get(gid))
+        .ok()
+        .and_then(|class_def| class_def.get(gid).try_into().ok())
         .unwrap_or_default()
 }
 
