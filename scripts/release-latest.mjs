@@ -105,7 +105,7 @@ function extractChangelogNotes(version) {
 }
 
 function npmDistTags(name) {
-  const result = run("npm", ["view", name, "dist-tags", "--json"], {
+  const result = run("npm", ["view", name, "dist-tags", "--json", "--prefer-online"], {
     capture: true,
   });
   const tags = JSON.parse(result.stdout.trim());

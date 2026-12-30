@@ -1,2 +1,4 @@
 allowBuilds:
   esbuild: false
+  # The Pages action installs the platform binary as an optional dependency.
+  workerd: false

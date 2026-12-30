@@ -96,7 +96,7 @@ function sleep(ms) {
 }
 
 function npmViewJson(spec, field) {
-  const result = run("npm", ["view", spec, field, "--json"], {
+  const result = run("npm", ["view", spec, field, "--json", "--prefer-online"], {
     capture: true,
     allowFailure: true,
   });
@@ -195,18 +195,21 @@ function assertPackageLayout(manifest) {
 }
 
 function verifyDistTag(name, version, distTag) {
-  for (let attempt = 0; attempt < 12; attempt += 1) {
+  // npm can accept a publish several minutes before updating the public tag.
+  const deadline = Date.now() + 10 * 60_000;
+  for (;;) {
     const tags = npmViewJson(name, "dist-tags");
     if (tags && tags[distTag] === version) {
       return;
     }
-    if (attempt < 11) {
-      sleep(5000);
-      continue;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(
+        `npm accepted ${name}@${version} but ${distTag} still points to ${tags?.[distTag] ?? "no version"}. Check the registry before retrying.`,
+      );
     }
-    throw new Error(
-      `npm dist-tag verification failed for ${name}: expected ${distTag} -> ${version}, got ${JSON.stringify(tags)}`,
-    );
+    console.log(`Waiting for npm to update ${name}@${distTag} to ${version}.`);
+    sleep(Math.min(10_000, remaining));
   }
 }
 
