@@ -20,7 +20,12 @@ import {
 import { ensureRawFont } from "../lib/decode-woff2.js";
 import { loadHyphenationLangs } from "../core/hyphenation.js";
 
-const fontCache = new Map<string, Promise<ArrayBuffer>>();
+// Suspend on a stable promise, but keep the source visible after a failed
+// asset load even when the caller has no separate error boundary.
+function recover<T>(resource: Promise<T>): Promise<T | Error> {
+  return resource.catch((cause: unknown) => cause instanceof Error ? cause : new Error(String(cause)));
+}
+const fontCache = new Map<string, Promise<ArrayBuffer | Error>>();
 const fontMapCache = new WeakMap<
   Record<number, ArrayBuffer>,
   ReturnType<typeof registerFontBinaryMap>
@@ -41,31 +46,31 @@ function registerFontMap(fonts: Record<number, ArrayBuffer>) {
   return registration;
 }
 
-function fetchFont(url: string): Promise<ArrayBuffer> {
+function fetchFont(url: string): Promise<ArrayBuffer | Error> {
   let p = fontCache.get(url);
   if (!p) {
-    p = fetch(url)
+    p = recover(fetch(url)
       .then((r) => {
         if (!r.ok) throw new Error(`Failed to load font (${r.status})`);
         return r.arrayBuffer();
       })
-      .then((buf) => ensureRawFont(buf));
+      .then((buf) => ensureRawFont(buf)));
     fontCache.set(url, p);
   }
   return p;
 }
 
-let _initPromise: Promise<void> | null = null;
-function ensureWasmInit(): Promise<void> {
-  _initPromise ??= init();
+let _initPromise: Promise<null | Error> | null = null;
+function ensureWasmInit(): Promise<null | Error> {
+  _initPromise ??= recover(init().then(() => null));
   return _initPromise;
 }
 
-const _hyphenCache = new Map<string, Promise<void>>();
-function ensureHyphenationData(lang: string): Promise<void> {
+const _hyphenCache = new Map<string, Promise<null | Error>>();
+function ensureHyphenationData(lang: string): Promise<null | Error> {
   let p = _hyphenCache.get(lang);
   if (!p) {
-    p = loadHyphenationLangs([lang]);
+    p = recover(loadHyphenationLangs([lang]).then(() => null));
     _hyphenCache.set(lang, p);
   }
   return p;
@@ -120,7 +125,7 @@ export interface KnuthPlassWrapProps {
   className?: string;
   /** Additional inline styles on the outer container. */
   style?: CSSProperties;
-  /** Fallback content shown while WASM or font is loading. */
+  /** Replacement for source text when layout or an asset is unavailable. */
   fallback?: ReactNode;
 }
 
@@ -173,10 +178,11 @@ export function KnuthPlassWrap({
   style,
   fallback,
 }: KnuthPlassWrapProps): ReactNode {
-  use(ensureWasmInit());
-  if (hyphenate) use(ensureHyphenationData(lang));
+  const wasmError = use(ensureWasmInit());
+  const dictionaryError = hyphenate && !wasmError ? use(ensureHyphenationData(lang)) : undefined;
 
-  const fetchedData = fontUrl ? use(fetchFont(fontUrl)) : null;
+  const fetched = fontUrl && !fontDataProp ? use(fetchFont(fontUrl)) : null;
+  const fetchedData = fetched instanceof Error ? null : fetched;
   const numericWeight = fontWeight;
 
   const fontData = useMemo(() => {
@@ -198,7 +204,8 @@ export function KnuthPlassWrap({
   }
   const effectiveFamily = fontFamily ?? registration?.name;
 
-  useLayoutFont(fontData);
+  const failure = wasmError ?? dictionaryError ?? registration?.error ?? (fetched instanceof Error ? fetched : null);
+  useLayoutFont(failure ? null : fontData);
   const [availableWidth, setAvailableWidth] = useState(0);
   const observe = useCallback((element: HTMLDivElement | null) => {
     if (!element || typeof ResizeObserver === "undefined") return;
@@ -214,7 +221,7 @@ export function KnuthPlassWrap({
   const wasmItal = fontStyle === "italic" || fontStyle === "oblique" ? 12 : 0;
 
   const lines = useMemo(() => {
-    if (!fontData || deferredLineWidth <= 0 || writingMode !== "horizontal-tb") return [];
+    if (failure || !fontData || deferredLineWidth <= 0 || writingMode !== "horizontal-tb") return [];
     try {
       return layoutWithSharedFont(fontData, {
         text,
@@ -235,6 +242,7 @@ export function KnuthPlassWrap({
       return [];
     }
   }, [
+    failure,
     fontData,
     text,
     fontSize,
@@ -250,8 +258,6 @@ export function KnuthPlassWrap({
     similarity,
     hz,
   ]);
-
-  if (!fontData || !effectiveFamily) return fallback ?? null;
 
   const lh = Math.round(fontSize * lineHeightMult);
 
@@ -269,6 +275,8 @@ export function KnuthPlassWrap({
 
   return (
     <div
+      data-kp-status={nativeLayout ? "native" : "enhanced"}
+      data-kp-message={failure?.message}
       className={className}
       style={style}
       lang={lang}

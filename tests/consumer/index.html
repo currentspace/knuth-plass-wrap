@@ -27,6 +27,9 @@
       };
       createRoot(document.querySelector("main")).render(
         createElement(Suspense, { fallback: "Loading" },
+          createElement(KnuthPlassWrap, { ...props, className: "missing", fontUrl: "/absent.ttf" }),
+          createElement(KnuthPlassWrap, { ...props, className: "invalid", fontData: new ArrayBuffer(24), fallback: "Available offline" }),
+          createElement(KnuthPlassWrap, { ...props, className: "no-font" }),
           createElement(KnuthPlassWrap, { ...props, className: "single", fontData }),
           createElement(KnuthPlassWrap, { ...props, className: "map", fontDataMap: { 400: fontData } }),
           createElement(KnuthPlassWrap, { ...props, className: "compressed", fontUrl: "/font.woff2" }),

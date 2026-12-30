@@ -12,6 +12,7 @@ Chooses line breaks across a whole paragraph using the algorithm behind TeX. Wor
 - **Hyphenation** — automatic hyphenation (17 languages) via language-specific tries
 - **Hz justification** — micro-adjusts the font's `wdth` axis per-line for tighter composition
 - **Variable font support** — `wght`, `opsz`, `ital`/`slnt`, `wdth` axes
+- **Rich paragraphs** — preserve links and emphasis, shape multiple fonts and verify rendered lines in the browser
 - **React 19** — `use()` + Suspense for zero-effect async loading
 - **Headless hook** — `useKnuthPlassWrap` returns lines for custom rendering
 - **Vanilla JS** — `init()` + `layoutParagraph()` works without React
@@ -70,7 +71,110 @@ fails to load. Copying a selection within one enhanced paragraph preserves
 the source text and removes generated hyphens. See the
 [browser findings and scope](docs/BROWSER_RENDERING.md).
 
-### React Component
+### Rich HTML
+
+Use `enhanceRichParagraph` on a paragraph you already own. The HTML remains
+readable while the font and WASM load. A link that wraps onto three lines
+still has one DOM node, focus target and set of event listeners.
+
+```html
+<p id="story" lang="en" style="font: 18px/1.55 Article, serif">
+  Read the <a href="/paper">original paper on line breaking</a> with
+  <em>emphasis</em> and <code style="font-family: Mono; white-space: nowrap">inline code</code>.
+</p>
+```
+
+```js
+import { enhanceRichParagraph } from "knuth-plass-wrap";
+
+const paragraph = enhanceRichParagraph(document.querySelector("#story"), {
+  font: "/fonts/SourceSans3[wght].ttf",
+  fonts: [{ family: "Mono", source: "/fonts/DMMono-Regular.ttf" }],
+});
+
+await paragraph.ready;
+if (paragraph.reason) console.info(paragraph.reason.code, paragraph.reason.message);
+// await paragraph.refresh() after a theme or typography change.
+// paragraph.destroy() before replacing the paragraph or navigating away.
+```
+
+`font` supplies one file for the root family. Use a variable font for multiple
+weights. The browser can synthesize emphasis when a separate italic face
+is unavailable. For exact face selection, provide `fonts` entries with
+`family`, `source`, and optional `weight`, `style` and `stretch`. A weight or
+stretch can be a number or an inclusive pair such as `[200, 900]`. Style
+defaults to `normal`. The first match for the first computed family wins
+over the shorthand. Each source accepts a URL or `ArrayBuffer` containing
+TTF, OTF or WOFF2. Only faces used in the paragraph load.
+
+The controller exposes `status`, `reason`, and the current `layout` when
+enhanced. It follows content-box width changes. A source edit stops the
+HTML controller and preserves your edit. Create a new controller for the
+new content. Reserve `data-kp-*` attributes for the library.
+
+### Rich paragraphs in React 19
+
+```tsx
+import { KnuthPlassParagraph } from "knuth-plass-wrap/react";
+
+const fonts = [
+  { family: "Article", source: "/fonts/Article-Regular.woff2", weight: 400 },
+  { family: "Article", source: "/fonts/Article-Bold.woff2", weight: 700 },
+  { family: "Article", source: "/fonts/Article-Italic.woff2", style: "italic" },
+] as const;
+
+export function Article() {
+  return (
+    <KnuthPlassParagraph fonts={fonts} style={{ fontFamily: "Article, serif" }}>
+      Read the <a href="/paper">original paper</a> with <em>real emphasis</em>
+      {" "}and a <strong>warning</strong>.
+    </KnuthPlassParagraph>
+  );
+}
+```
+
+The component renders a semantic `<p>` on the server and hydrates the same
+inline tree. No Suspense boundary is required. Omit `lineWidth` for fluid
+layout. Inspect `data-kp-status` (`loading`, `enhanced`, `native`),
+`data-kp-reason` and `data-kp-message` on the paragraph for diagnostics.
+
+Both rich adapters support horizontal LTR inline prose with normal HTML
+whitespace, explicit nowrap scopes, `<br>`, `<wbr>` and soft hyphens.
+Unsupported content, missing glyphs and browser layout mismatches fall back
+to native wrapping for the whole paragraph. Automatic dictionary hyphenation
+and per-line width-axis adjustment are available on the plain-text path.
+See the [support boundaries and verification rules](docs/BROWSER_RENDERING.md#rich-paragraphs).
+
+### Styled runs without a DOM
+
+```ts
+import { init, layoutRuns, registerLayoutFont, unregisterLayoutFont } from "knuth-plass-wrap";
+
+await init();
+const response = await fetch("/fonts/SourceSans3[wght].ttf");
+if (!response.ok) throw new Error("Unable to load font");
+const font = registerLayoutFont(await response.arrayBuffer());
+try {
+  const result = layoutRuns([
+    { id: "intro", text: "Read the ", font, fontSize: 18 },
+    { id: "link", text: "original paper", font, fontSize: 18, fontWeight: 700 },
+    { id: "line", break: "hard" },
+    { id: "note", text: "Part two", font, fontSize: 15, nowrap: true },
+  ], { lineWidth: 320 });
+  console.log(result.lines, result.fragments, result.breaks);
+} finally {
+  unregisterLayoutFont(font);
+}
+```
+
+Use a unique ID for every text or break run. Break runs accept `"hard"`
+and `"wbr"`. Each line indexes a half-open range of fragments. Each fragment
+has a run ID, UTF-16 start and exclusive end in the original run, a line
+index, font stretch, natural trailing gap width and a signed pixel adjustment.
+Each chosen break records its source position, kind and whether to draw a
+hyphen. Check `missingGlyphs` and `overfull` on every line before painting.
+
+### Plain text in React
 
 ```tsx
 import { Suspense } from "react";
@@ -93,7 +197,9 @@ function Article() {
 The component suspends while the WASM module and font load. Omit `lineWidth`
 to follow the container or pass a fixed width in CSS pixels. It renders a
 div per line, uses the engine's compression and lets CSS expand shorter
-lines. Use the paragraph adapter for source-preserving copy.
+lines. Failed assets and missing font inputs show the source or your
+`fallback`. Inspect `data-kp-status` and `data-kp-message` on the wrapper.
+Use the paragraph adapter for source-preserving copy.
 
 ### Headless Hook
 
@@ -359,6 +465,7 @@ KP_TEST_PREVIEW=1 pnpm test:e2e:pw  # Check the built site and its WASM assets
 pnpm build:package # Build library (WASM + ESM + CJS + types)
 pnpm test:package  # Exercise built ESM and CommonJS exports
 pnpm test:consumer # Bundle a React app and verify rendered lines in Chromium
+pnpm test:rich     # Hydrate and reflow semantic HTML in all three browser engines
 pnpm test:metrics  # Check advances and source ranges across all fixture fonts
 pnpm test:browser --all # Verify website rendering in Chromium, Firefox and WebKit
 pnpm lint          # Run ESLint

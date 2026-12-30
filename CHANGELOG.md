@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add `layoutRuns` for styled text with multiple registered fonts, UTF-16 ranges and per-gap spacing.
+- Add `enhanceRichParagraph` and React 19 `KnuthPlassParagraph` with stable inline elements, hydration, layout verification and native fallback.
+- Keep source text or the supplied fallback visible when plain React layout cannot load a font, WASM or dictionary.
+- Add a live rich HTML example and test reflow, focus, selection and copying in Chromium, Firefox and WebKit.
+
 ## 2.0.0
 
 - Move the package to core-first npm exports with React 19 as an optional peer entry point.

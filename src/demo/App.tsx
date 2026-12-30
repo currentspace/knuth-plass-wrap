@@ -1,9 +1,11 @@
+import { KnuthPlassParagraph } from "../react/KnuthPlassParagraph";
 import { keyedLines } from "../lib/keyed-lines";
 import { version as justifVersion } from "justif/package.json";
 import {
   Suspense,
   use,
   useReducer,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -264,6 +266,57 @@ function LocalOutput({
   );
 }
 
+const inlineFonts = [{ family: "Lab DM Mono", source: "/fonts/DMMono-Regular.ttf" }];
+const inlineContent = (
+  <>
+    A production article may combine <em>emphasis</em>,{" "}
+    <a href={JUSTIF_REPO} target="_blank" rel="noreferrer">
+      a link to the original source with a description long enough to cross several lines
+    </a>, <strong>strong warnings</strong>, and an unbreakable <code>white-space token</code>{" "}
+    inside one paragraph. Line breaking is only useful if those semantics, selection behavior,
+    and accessible relationships survive the layout pass.
+  </>
+);
+
+function RichOutput({
+  font, width, fontSize, profile, signature, dispatch,
+}: {
+  font: ComparisonFont;
+  width: number;
+  fontSize: number;
+  profile: Profile;
+  signature: string;
+  dispatch: Dispatch<MetricAction>;
+}): ReactNode {
+  const outputRef = useRef<HTMLDivElement>(null);
+  useLayoutMeasurement(outputRef, width, null, signature, "local", dispatch);
+  const typography = useMemo(() => ({
+    fontFamily: `"${font.family}"`, fontSize, fontWeight: font.weight,
+    lineHeight: `${Math.round(fontSize * 1.55)}px`,
+  }), [font, fontSize]);
+  return (
+    <div ref={outputRef} style={{ width }}>
+      <KnuthPlassParagraph
+        style={typography}
+        className="engine-output local-output rich-output"
+        font={font.fileUrl}
+        fonts={inlineFonts}
+        similarityDemerits={profile === "product" ? 2000 : 0}
+        lang="en"
+        aria-label={`knuth-plass-wrap output in ${font.label}`}
+      >
+        {inlineContent}
+      </KnuthPlassParagraph>
+      <span className="engine-status rich-status" role="status">
+        <span aria-hidden="true" />
+        <span className="enhanced-label">enhanced</span>
+        <span className="native-label">native fallback</span>
+        <span className="loading-label">enhancing</span>
+      </span>
+    </div>
+  );
+}
+
 function JustifOutput({
   font,
   html,
@@ -394,11 +447,11 @@ function EngineCard({
         <div>
           <span className="engine-index">{local ? "A" : "B"}</span>
           <div>
-            <p>{local ? "font binary → line records" : "HTML → enhanced HTML"}</p>
+            <p>{local && !richCase ? "font binary → line records" : "HTML → enhanced HTML"}</p>
             <h3>{local ? "knuth-plass-wrap" : "Justif"}</h3>
           </div>
         </div>
-        <span className="version-chip">{local ? "v2.0.0" : `v${justifVersion}`}</span>
+        <span className="version-chip">{local ? "local build" : `v${justifVersion}`}</span>
       </header>
 
       <div className="engine-feature-strip">
@@ -429,7 +482,7 @@ function EngineCard({
         <div className="semantic-result">
           <span>{metrics.semanticNodes}</span>
           {local
-            ? " inline semantic elements: the public input is plain text."
+            ? " original inline elements remain in the paragraph."
             : " inline semantic elements remain in the enhanced paragraph."}
         </div>
       )}
@@ -501,13 +554,15 @@ function metricsReducer(
 }
 
 function LiveLab(): ReactNode {
-  const [caseId, setCaseId] = useState("balanced");
+  const [caseId, setCaseId] = useState(() =>
+    new URLSearchParams(location.search).get("case") === "inline" ? "inline" : "balanced",
+  );
   const activeCase =
     COMPARISON_CASES.find((candidate) => candidate.id === caseId) ??
     COMPARISON_CASES[0];
   const [fontId, setFontId] = useState(activeCase.recommendedFont);
   const [width, setWidth] = useState(activeCase.recommendedWidth);
-  const [fontSize, setFontSize] = useState(18);
+  const [fontSize, setFontSize] = useState(caseId === "inline" ? 17 : 18);
   const [hyphenate, setHyphenate] = useState(true);
   const [profile, setProfile] = useState<Profile>("controlled");
   const [customText, setCustomText] = useState("");
@@ -515,6 +570,7 @@ function LiveLab(): ReactNode {
   const font =
     COMPARISON_FONTS.find((candidate) => candidate.id === fontId) ??
     COMPARISON_FONTS[0];
+  const richCase = Boolean(activeCase.html) && !customText.trim();
   const text = customText.trim() || activeCase.text;
   const html =
     customText.trim().length > 0
@@ -546,12 +602,12 @@ function LiveLab(): ReactNode {
       <div className="section-heading lab-heading">
         <div>
           <span className="section-number">01 / Live evidence</span>
-          <h2 id="lab-title">One input. Both released engines.</h2>
+          <h2 id="lab-title">One input. Two engines.</h2>
         </div>
         <p>
           The panes use the same repository-bundled TTF, content-box width,
-          font size, and English hyphenation setting. Measurements are read
-          from the painted DOM in this browser.
+          and font size. Both panes use manual hyphenation for rich HTML.
+          Measurements come from the painted text in this browser.
         </p>
       </div>
 
@@ -643,12 +699,13 @@ function LiveLab(): ReactNode {
           <label className="check-control">
             <input
               type="checkbox"
-              checked={hyphenate}
+              checked={hyphenate && !richCase}
+              disabled={richCase}
               onChange={(event) => setHyphenate(event.target.checked)}
             />
             <span>
               Hyphenation
-              <small>English patterns in both engines</small>
+              <small>{richCase ? "Manual breaks in rich HTML" : "English patterns in both engines"}</small>
             </span>
           </label>
         </fieldset>
@@ -681,36 +738,47 @@ function LiveLab(): ReactNode {
         <span>
           {profile === "controlled"
             ? "Nominal word-space stretch/shrink is matched at +50%/−20%. Local Hz/similarity and Justif’s extra microtype are off; each engine still keeps its own passes, penalties, emergency behavior, and hyphenation implementation."
-            : "knuth-plass-wrap enables similarity and ±2% wdth where the font supports it. Justif uses its defaults: wdth expansion, tracking, protrusion, hanging punctuation, and a one-third last-line target."}
+            : "knuth-plass-wrap enables similarity and ±2% wdth for plain text where the font supports it. Justif uses its defaults: wdth expansion, tracking, protrusion, hanging punctuation, and a one-third last-line target."}
         </span>
       </div>
 
       <div className="comparison-overflow">
-        <div className="comparison-grid" key={signature}>
+        <div className="comparison-grid" key={richCase ? "rich" : signature}>
           <EngineCard
             engine="local"
             metrics={metrics.local}
-            richCase={Boolean(activeCase.html) && !customText}
+            richCase={richCase}
             width={width}
           >
             <Suspense fallback={<LoadingOutput width={width} />}>
-              <LocalOutput
-                font={font}
-                text={text}
-                width={width}
-                fontSize={fontSize}
-                hyphenate={hyphenate}
-                profile={profile}
-                signature={signature}
-                dispatch={dispatch}
-              />
+              {richCase ? (
+                <RichOutput
+                  font={font}
+                  width={width}
+                  fontSize={fontSize}
+                  profile={profile}
+                  signature={signature}
+                  dispatch={dispatch}
+                />
+              ) : (
+                <LocalOutput
+                  font={font}
+                  text={text}
+                  width={width}
+                  fontSize={fontSize}
+                  hyphenate={hyphenate}
+                  profile={profile}
+                  signature={signature}
+                  dispatch={dispatch}
+                />
+              )}
             </Suspense>
           </EngineCard>
 
           <EngineCard
             engine="justif"
             metrics={metrics.justif}
-            richCase={Boolean(activeCase.html) && !customText}
+            richCase={richCase}
             width={width}
           >
             <Suspense fallback={<LoadingOutput width={width} />}>
@@ -719,7 +787,7 @@ function LiveLab(): ReactNode {
                 html={html}
                 width={width}
                 fontSize={fontSize}
-                hyphenate={hyphenate}
+                hyphenate={hyphenate && !richCase}
                 profile={profile}
                 signature={signature}
                 dispatch={dispatch}
@@ -934,9 +1002,9 @@ function TradeoffsSection(): ReactNode {
             <div>
               <h4>Costs & limits</h4>
               <ul>
-                <li>The public paragraph model is one plain string, one font, one width.</li>
-                <li>No inline links, emphasis, fallback-font shaping, floats, or variable line measures.</li>
-                <li>The React renderer creates structural div boundaries per line.</li>
+                <li>Every typeface used in a rich paragraph needs a matching font file.</li>
+                <li>Unsupported inline styles, missing glyphs and mixed directions use native wrapping.</li>
+                <li>Automatic hyphenation and per-line width adjustment apply to plain text.</li>
                 <li>writingMode is accepted but horizontal width is still the optimization axis.</li>
                 <li>The legacy KPHarfrustCard demo subtracts a 10 px safety allowance for measurement/render drift; this lab deliberately does not.</li>
               </ul>

@@ -23,6 +23,7 @@ try {
     console.error(error);
     errors.push(error.message);
   });
+  await page.route("**/absent.ttf", (route) => route.fulfill({ status: 404 }));
   await page.route("**/missing/en.bin", (route) =>
     route.fulfill({ contentType: "text/html", body: "<html></html>" }),
   );
@@ -44,6 +45,13 @@ try {
   assert.equal(await page.locator(".responsive").textContent(),
     "Extraordinary accomplishments require extraordinary dedication.");
   assert.equal(await page.evaluate(() => globalThis.document.fonts.size), 3);
+  assert.equal(await page.locator(".invalid").textContent(), "Available offline");
+  for (const selector of [".missing", ".invalid", ".no-font"]) {
+    assert.equal(await page.locator(selector).getAttribute("data-kp-status"), "native");
+  }
+  assert.match(await page.locator(".missing").getAttribute("data-kp-message"), /404/);
+  assert.match(await page.locator(".no-font").textContent(), /Extraordinary accomplishments/);
+  assert.match(await page.locator(".missing").textContent(), /Extraordinary accomplishments/);
   assert.deepEqual(errors, []);
   console.log("Bundled React font registration and English hyphenation passed");
 } finally {

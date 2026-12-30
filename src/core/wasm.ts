@@ -1,3 +1,4 @@
+import type { RichLine } from "./runs.js";
 import type { BinaryData, Line, HzLine, InitInput, LayoutOptions } from "./types.js";
 import { SIMILAR_DEM } from "./constants.js";
 import { _setHyphenationBindings } from "./hyphenation.js";
@@ -50,6 +51,14 @@ type RawLayoutWithFontFn = (
   opsz: number,
   ital: number,
 ) => Line[] | HzLine[];
+
+type RunSolver = (units: unknown[], styles: unknown[], width: number, similarity: number) =>
+  (Omit<RichLine, "breakKind"> & { gaps: number[]; ratio: number })[];
+let _solveRuns: RunSolver | undefined;
+export const solveRuns: RunSolver = (...args) => {
+  if (!_solveRuns) throw new Error("Call await init() before layoutRuns()");
+  return _solveRuns(...args);
+};
 
 let _layoutFn: RawLayoutFn | null = null;
 let _measureFn: RawMeasureFn | null = null;
@@ -105,6 +114,7 @@ export async function init(input?: InitInput): Promise<void> {
       await mod.default();
     }
 
+    _solveRuns = mod.layout_runs as RunSolver;
     _layoutFn = mod.layout_paragraph as RawLayoutFn;
     _measureFn = mod.measure_word_width;
     _registerFontFn = mod.register_layout_font;
@@ -114,7 +124,13 @@ export async function init(input?: InitInput): Promise<void> {
     _setHyphenationBindings(mod.load_hyphenation_data, mod.has_hyphenation_data);
   })();
 
-  await _initPromise;
+  try {
+    await _initPromise;
+  } catch (error) {
+    // A failed custom URL or transient fetch must not poison future calls.
+    _initPromise = null;
+    throw error;
+  }
 }
 
 /** Returns `true` if the WASM module has been initialized. */

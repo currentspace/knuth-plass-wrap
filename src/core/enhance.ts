@@ -1,4 +1,4 @@
-import { ensureRawFont } from "../lib/decode-woff2.js";
+import { acquireFace, contentWidth, type Face } from "./browser-fonts.js";
 import { layoutWithSharedFont, retainFont } from "./font-pool.js";
 import { loadHyphenationLangs } from "./hyphenation.js";
 import { lineStyle } from "./line-style.js";
@@ -25,51 +25,6 @@ export interface ParagraphController {
   refresh(): void;
   /** Disconnect observers, release assets and restore the original text nodes. */
   destroy(): void;
-}
-
-interface Face {
-  data: ArrayBuffer;
-  face: FontFace;
-}
-let serial = 0;
-const faces = new Map<ParagraphOptions["font"], { ready: Promise<Face>; users: number }>();
-
-async function loadFace(source: ParagraphOptions["font"]): Promise<Face> {
-  let bytes: ArrayBuffer;
-  if (typeof source === "string") {
-    const response = await fetch(source);
-    if (!response.ok) throw new Error(`Font request failed (${response.status})`);
-    bytes = await response.arrayBuffer();
-  } else {
-    bytes = source;
-  }
-  const data = await ensureRawFont(bytes);
-  const face = new FontFace(`__kp_web_${++serial}`, data, { weight: "1 1000", stretch: "25% 200%" });
-  await face.load();
-  document.fonts.add(face);
-  return { data, face };
-}
-
-function acquireFace(source: ParagraphOptions["font"]) {
-  const entry = faces.get(source) ?? { ready: loadFace(source), users: 0 };
-  faces.set(source, entry);
-  entry.users++;
-  return {
-    ready: entry.ready,
-    release: () => {
-      if (--entry.users === 0) {
-        faces.delete(source);
-        void entry.ready.then(({ face }) => document.fonts.delete(face), () => false);
-      }
-    },
-  };
-}
-
-function contentWidth(css: CSSStyleDeclaration): number {
-  const width = parseFloat(css.width);
-  if (css.boxSizing !== "border-box") return width;
-  return width - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight)
-    - parseFloat(css.borderLeftWidth) - parseFloat(css.borderRightWidth);
 }
 
 // A selection spanning several block spans would otherwise acquire line breaks.

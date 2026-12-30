@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <style>p { width: 295px; font: 20px/1.5 Body; }</style>
+  <main></main>
+  <script type="module">
+    import { hydrateRoot } from "react-dom/client";
+    import { enhanceRichParagraph } from "knuth-plass-wrap";
+    import { article, options } from "../../scripts/rich-fixture.mjs";
+    const counts = { ref: 0, detach: 0, direct: 0, click: 0 };
+    const link = document.querySelector("#paper");
+    const first = link.firstChild;
+    link.focus();
+    window.fixture = {
+      counts, link, first, enhanceRichParagraph, options,
+      start() {
+        const ref = (node) => {
+          counts.ref++;
+          const click = () => counts.direct++;
+          node.addEventListener("click", click);
+          return () => { counts.detach++; node.removeEventListener("click", click); };
+        };
+        const click = (event) => { event.preventDefault(); counts.click++; };
+        return hydrateRoot(document.querySelector("main"), article(ref, click));
+      }
+    };
+  </script>
+</html>

@@ -96,6 +96,20 @@ function measureScript(presetName: string): string {
 const COLLECT_SCRIPT = `
   var allDivs = document.querySelectorAll('[data-testid="local-line"]');
   var results = [];
+  var rich = document.querySelector('.rich-output[data-kp-status="enhanced"]');
+  if (rich) {
+    var box = rich.getBoundingClientRect();
+    rich.querySelectorAll('[data-kp-line-index]').forEach(function(unit) {
+      var index = Number(unit.dataset.kpLineIndex);
+      var rect = unit.getBoundingClientRect();
+      var record = results[index] || { text: '', containerW: box.width, natW: 0, ta: 'justify', last: false };
+      record.text += unit.textContent;
+      record.natW = Math.max(record.natW, rect.right - box.left);
+      record.gap = box.width - record.natW;
+      results[index] = record;
+    });
+    results[results.length - 1].last = true;
+  }
   for (var i = 0; i < allDivs.length; i++) {
     var d = allDivs[i];
     var cs = getComputedStyle(d);
@@ -186,7 +200,7 @@ async function testPlaywright(
     for (const preset of PRESETS) {
       const button = page.locator(".case-picker button").filter({ hasText: preset });
       await button.click();
-      await page.locator('[data-testid="local-line"]').first().waitFor();
+      await page.locator('[data-testid="local-line"], .rich-output[data-kp-status="enhanced"]').first().waitFor();
       await page.locator("[data-status-label]").filter({ hasText: "enhanced" }).waitFor();
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
       const raw = await page.evaluate<string>(`(() => { ${COLLECT_SCRIPT} })()`);

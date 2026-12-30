@@ -44,3 +44,11 @@ export { isWoff2, ensureRawFont } from "../lib/decode-woff2.js";
 export { lineStyle } from "./line-style.js";
 export { enhanceParagraph } from "./enhance.js";
 export type { ParagraphController, ParagraphOptions } from "./enhance.js";
+export { layoutRuns } from "./runs.js";
+export type {
+  TextRun, BreakRun, ChosenBreak, RunFragment, RichLine, RichLayoutOptions, RichLayoutResult,
+} from "./runs.js";
+export { enhanceRichParagraph } from "./rich.js";
+export type {
+  RichFont, RichParagraphOptions, RichParagraphController, RichStatus, RichFallback,
+} from "./rich.js";

@@ -27,3 +27,9 @@ export function layoutWithSharedFont(data: ArrayBuffer, options: LayoutOptions):
   const entry = pool.get(data);
   return entry ? layoutParagraphWithFont(entry.handle, options) : layoutParagraph(data, options);
 }
+
+export function retainedHandle(data: ArrayBuffer): number {
+  const entry = pool.get(data);
+  if (!entry) throw new Error("Font has not been retained");
+  return entry.handle;
+}

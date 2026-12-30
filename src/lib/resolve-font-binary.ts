@@ -10,7 +10,23 @@ const _isBrowser =
   typeof document !== "undefined" && typeof FontFace !== "undefined";
 
 let _counter = 0;
-const _cache = new WeakMap<ArrayBuffer, { name: string; ready: Promise<void> }>();
+interface FontRegistration {
+  name: string;
+  ready: Promise<void>;
+  /** Inspect after ready settles. Failed faces are never added to document.fonts. */
+  readonly error: Error | null;
+}
+
+function registration(name: string, faces: FontFace[]): FontRegistration {
+  let error: Error | null = null;
+  const ready = Promise.all(faces.map((face) => face.load())).then(
+    (loaded) => { for (const face of loaded) document.fonts.add(face); },
+    (cause: unknown) => { error = cause instanceof Error ? cause : new Error(String(cause)); },
+  );
+  return { name, ready, get error() { return error; } };
+}
+
+const _cache = new WeakMap<ArrayBuffer, FontRegistration>();
 
 /**
  * Register a font binary as an @font-face with a unique scoped family name.
@@ -26,9 +42,9 @@ const _cache = new WeakMap<ArrayBuffer, { name: string; ready: Promise<void> }>(
 export function registerFontBinary(
   family: string,
   binary: ArrayBuffer,
-): { name: string; ready: Promise<void> } {
+): FontRegistration {
   if (!_isBrowser) {
-    return { name: family, ready: Promise.resolve() };
+    return { name: family, ready: Promise.resolve(), error: null };
   }
 
   const cached = _cache.get(binary);
@@ -42,12 +58,7 @@ export function registerFontBinary(
     weight: "1 1000",
     stretch: "25% 200%",
   });
-  const ready = face.load().then(
-    (loaded) => { document.fonts.add(loaded); },
-    () => { /* consumer's binary failed to parse -- fallback fonts will apply */ },
-  );
-
-  const entry = { name: scopedName, ready };
+  const entry = registration(scopedName, [face]);
   _cache.set(binary, entry);
   return entry;
 }
@@ -68,27 +79,17 @@ export function registerFontBinary(
 export function registerFontBinaryMap(
   family: string,
   entries: { binary: ArrayBuffer; weight: number }[],
-): { name: string; ready: Promise<void> } {
+): FontRegistration {
   if (!_isBrowser) {
-    return { name: family, ready: Promise.resolve() };
+    return { name: family, ready: Promise.resolve(), error: null };
   }
 
   const bare = family.split(",")[0].trim().replace(/"/g, "");
   const id = ++_counter;
   const scopedName = `__kp_${bare}_${id}`;
 
-  const facePromises = entries.map(({ binary, weight }) => {
-    const face = new FontFace(scopedName, binary, {
-      weight: String(weight),
-      stretch: "25% 200%",
-    });
-    return face.load().then(
-      (loaded) => { document.fonts.add(loaded); },
-      () => { /* individual weight failed to parse -- skip it */ },
-    );
-  });
-
-  const ready = Promise.all(facePromises).then(() => undefined);
-
-  return { name: scopedName, ready };
+  const faces = entries.map(({ binary, weight }) =>
+    new FontFace(scopedName, binary, { weight: String(weight), stretch: "25% 200%" }),
+  );
+  return registration(scopedName, faces);
 }

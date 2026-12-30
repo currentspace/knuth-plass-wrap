@@ -22,8 +22,17 @@ export function useLayoutMeasurement<ElementType extends HTMLElement>(
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) return;
-    return scheduleAnalysis(root, width, elapsedMs, (metrics) => {
+    const rich = root.querySelector<HTMLElement>("[data-kp-status]");
+    const measure = () => scheduleAnalysis(rich ?? root, width, elapsedMs, (metrics) => {
       dispatch({ engine, metrics, signature });
     });
+    let cancel = measure();
+    if (!rich) return cancel;
+    const observer = new MutationObserver(() => {
+      cancel();
+      cancel = measure();
+    });
+    observer.observe(rich, { subtree: true, attributes: true, attributeFilter: ["data-kp-status", "data-kp-line-index"] });
+    return () => { observer.disconnect(); cancel(); };
   }, [dispatch, elapsedMs, engine, rootRef, signature, width]);
 }

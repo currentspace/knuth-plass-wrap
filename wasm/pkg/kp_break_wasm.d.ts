@@ -18,6 +18,8 @@ export function layout_paragraph(font_data: Uint8Array | number[], font_size_px:
 
 export function layout_paragraph_for_font(font_handle: number, font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number): any;
 
+export function layout_runs(units: any, styles: any, width: number, similarity: number): any;
+
 /**
  * Load hyphenation trie data for a language. Must be called before
  * `layout_paragraph` with `hyphenate=true` for that language.
@@ -47,6 +49,7 @@ export interface InitOutput {
     readonly kp_break_pass: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number];
     readonly layout_paragraph: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => any;
     readonly layout_paragraph_for_font: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => any;
+    readonly layout_runs: (a: any, b: any, c: number, d: number) => [number, number, number];
     readonly load_hyphenation_data: (a: number, b: number, c: number, d: number) => void;
     readonly measure_word_width: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => number;
     readonly register_layout_font: (a: number, b: number) => number;
@@ -55,7 +58,10 @@ export interface InitOutput {
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

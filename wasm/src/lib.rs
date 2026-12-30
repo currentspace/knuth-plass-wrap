@@ -1,3 +1,5 @@
+mod runs;
+
 use harfrust::{Direction, Feature, FontRef, ShaperData, ShaperInstance, Tag, UnicodeBuffer};
 use icu_segmenter::LineSegmenter;
 use serde::Serialize;
@@ -207,6 +209,7 @@ struct LineOut {
     wdth: f64,
 }
 
+#[derive(Default)]
 struct Item {
     t: u8,
     w: f64,

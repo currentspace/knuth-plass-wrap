@@ -126,14 +126,14 @@ export const COMPARISON_CASES: ComparisonCase[] = [
     label: "Inline semantics",
     shortLabel: "Rich HTML",
     description:
-      "This intentionally tests product shape, not identical paint: one side receives plain text; Justif receives real inline HTML.",
+      "Both panes receive the same emphasis, link, bold text and unbreakable code. The local renderer keeps the original elements as the measure changes.",
     text:
-      "A production article may combine emphasis, source links, strong warnings, and an unbreakable white-space token inside one paragraph. Line breaking is only useful if those semantics, selection behavior, and accessible relationships survive the layout pass.",
+      "A production article may combine emphasis, a link to the original source with a description long enough to cross several lines, strong warnings, and an unbreakable white-space token inside one paragraph. Line breaking is only useful if those semantics, selection behavior, and accessible relationships survive the layout pass.",
     html:
-      'A production article may combine <em>emphasis</em>, <a href="https://github.com/lyallcooper/justif" target="_blank" rel="noreferrer">source links</a>, <strong>strong warnings</strong>, and an unbreakable <code>white-space token</code> inside one paragraph. Line breaking is only useful if those semantics, selection behavior, and accessible relationships survive the layout pass.',
+      'A production article may combine <em>emphasis</em>, <a href="https://github.com/lyallcooper/justif" target="_blank" rel="noreferrer">a link to the original source with a description long enough to cross several lines</a>, <strong>strong warnings</strong>, and an unbreakable <code>white-space token</code> inside one paragraph. Line breaking is only useful if those semantics, selection behavior, and accessible relationships survive the layout pass.',
     recommendedFont: "source-sans",
     recommendedWidth: 400,
-    signal: "Inspect, select, and follow the inline elements in the Justif pane.",
+    signal: "Resize the paragraph and select text across the link in either pane.",
   },
   {
     id: "punctuation",
@@ -153,7 +153,7 @@ export const COMPARISON_CASES: ComparisonCase[] = [
 export const COMPARISON_ROWS = [
   {
     criterion: "Primary input",
-    local: "Plain text and a supplied TTF, OTF or WOFF2 font",
+    local: "Text, styled runs or inline HTML with supplied font files",
     justif: "Existing HTML + its computed browser styles",
   },
   {
@@ -163,8 +163,8 @@ export const COMPARISON_ROWS = [
   },
   {
     criterion: "Output",
-    local: "Line records, responsive React or plain paragraph enhancement",
-    justif: "Enhanced inline DOM with wrapping links, emphasis, and hard breaks",
+    local: "Line records, responsive React or enhanced HTML with the original links",
+    justif: "One cloned semantic tree that flows across lines",
   },
   {
     criterion: "Break model",
@@ -173,7 +173,7 @@ export const COMPARISON_ROWS = [
   },
   {
     criterion: "Microtype",
-    local: "Word-space flex + optional per-line wdth-axis Hz adjustment",
+    local: "Word spacing and optional per-line width adjustment for plain text",
     justif: "Word spacing, wdth expansion, tracking, protrusion, hanging punctuation, last-line fit",
   },
   {

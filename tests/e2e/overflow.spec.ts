@@ -8,7 +8,7 @@ test("desktop fixtures stay within the comparison frame", async ({ page }) => {
   for (let index = 0; index < CASE_LABELS.length; index++) {
     await page.locator(".case-picker button").nth(index).click();
     await waitForEngines(page);
-    const worstOverflow = await page.getByTestId("local-line").evaluateAll(
+    const worstOverflow = await page.locator('[data-testid="local-line"], .rich-output[data-kp-status="enhanced"]').evaluateAll(
       (lines) =>
         Math.max(
           0,

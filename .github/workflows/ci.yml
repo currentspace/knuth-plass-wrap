@@ -74,6 +74,7 @@ jobs:
       - run: pnpm test:metrics
       - run: pnpm exec playwright install --with-deps --only-shell chromium firefox webkit
       - run: pnpm test:consumer
+      - run: pnpm test:rich
       - run: pnpm test:browser --all
       - run: pnpm build:demo
       - name: Test the production demo
