@@ -9,6 +9,7 @@ test("every comparison fixture renders in both engines", async ({ page }) => {
     await page.locator(".case-picker button").nth(index).click();
     await waitForEngines(page);
     expect(await page.locator('[data-testid="local-line"], .rich-output[data-kp-status="enhanced"]').count()).toBeGreaterThan(0);
+    await expect(page.locator(".break-map[data-breaks]")).toBeVisible();
     await expect(page.getByTestId("justif-output")).not.toBeEmpty();
   }
 });

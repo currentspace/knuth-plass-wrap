@@ -75,6 +75,20 @@ for (const [format, load] of [
     }
     const soft = core.layoutRuns([{ ...run, id: "a", text: "abc\u00addef" }], { lineWidth: 42 });
     assert.equal(soft.lines[0].breakKind, "soft-hyphen");
+    const word = { ...run, id: "dictionary", text: "extraordinary accomplishments", lang: "en-US" };
+    const automatic = core.layoutRuns([word], { lineWidth: 90, hyphenate: true, tracking: 0.02, lastLineMinWidth: 0.33 });
+    assert.ok(automatic.breaks.some((b) => b.kind === "hyphen" && b.syntheticHyphen));
+    assert.ok(automatic.lines.every((l) => Math.abs(l.tracking) <= 0.02));
+    assert.equal(automatic.fragments.map((f) => word.text.slice(f.utf16Start, f.utf16End)).join(""), word.text);
+    assert.equal(core.layoutRuns([{ ...word, hyphenate: false }], { lineWidth: 90, hyphenate: true }).fragments.length, 2);
+    assert.equal(core.layoutRuns([{ ...word, text: "ex\u00adtraordinary" }], { lineWidth: 90, hyphenate: true }).fragments.length, 2);
+    assert.equal(core.layoutRuns([{ ...word, text: "inter" }, { ...word, id: "tail", text: "nationalization" }],
+      { lineWidth: 90, hyphenate: true }).fragments.length, 2);
+    const edges = core.layoutRuns([{ ...run, id: "edge", text: "code", inlineStart: 5, inlineEnd: 3 }], { lineWidth: 100 });
+    assert.equal(edges.lines[0].naturalWidth, core.measureWord(font, 16, "code") + 8);
+    for (const invalid of [{ opticalMargin: 1.1 }, { hz: { min: 101, max: 95 } }, { tracking: 0.1 }, { lastLineMinWidth: -1 }, { spacing: { pull: 2 } }, { spacing: { shrink: NaN } }]) {
+      assert.throws(() => core.layoutRuns([word], { lineWidth: 90, ...invalid }), RangeError);
+    }
     const wbr = core.layoutRuns([
       { ...run, id: "before", text: "hello" }, { id: "hint", break: "wbr" },
       { ...run, id: "after", text: "world" },
@@ -83,6 +97,39 @@ for (const [format, load] of [
     const unicode = core.layoutRuns([{ ...run, id: "unicode", text: "😀  a\u00a0b" }], { lineWidth: 200 });
     assert.deepEqual(unicode.fragments.map((part) => [part.utf16Start, part.utf16End]), [[0, 4], [4, 7]]);
     assert.ok(unicode.lines[0].missingGlyphs);
+    const quote = [{ ...run, id: "quote", text: '"Good." more words' }];
+    const normal = core.layoutRuns(quote, { lineWidth: 60 });
+    const hanging = core.layoutRuns(quote, { lineWidth: 60, opticalMargin: true });
+    assert.ok(normal.lines[0].overfull);
+    assert.ok(!hanging.lines[0].overfull && hanging.lines[0].opticalStart > 0 && hanging.lines[0].opticalEnd > 0);
+    assert.equal(hanging.lines.at(-1).opticalEnd, 0);
+    const mixed = core.registerLayoutFont(readFileSync("fonts/RobotoFlex-VariableFont.ttf"));
+    try {
+      const samples = [
+        { ...run, id: "head", font: mixed, text: "A paragraph with a " },
+        { ...run, id: "fixed", text: "code " },
+        { ...run, id: "rest", font: mixed, text: "sample and enough words to need several lines of justified prose." },
+      ];
+      const stretches = [];
+      for (const lineWidth of [146, 180, 220, 260]) {
+        const fit = core.layoutRuns(samples, { lineWidth, hz: { min: 96, max: 104 } });
+        for (const f of fit.fragments) {
+          assert.ok(f.fontStretch >= 96 && f.fontStretch <= 104);
+          if (f.runId === "fixed") assert.equal(f.fontStretch, 100);
+          stretches.push(f.fontStretch);
+        }
+        for (const line of fit.lines) {
+          assert.ok(!line.overfull && line.naturalWidth + line.adjustment <= lineWidth + 0.1);
+        }
+      }
+      assert.ok(stretches.some((w) => w < 100) && stretches.some((w) => w > 100));
+    } finally {
+      core.unregisterLayoutFont(mixed);
+    }
+    const cjk = { ...run, id: "cjk", text: "𠀀文「日本語」本文" };
+    const parts = core.layoutRuns([cjk], { lineWidth: 40 }).fragments;
+    assert.deepEqual(parts.map((f) => cjk.text.slice(f.utf16Start, f.utf16End)), ["𠀀", "文", "「日", "本", "語」", "本", "文"]);
+    assert.equal(core.layoutRuns([{ ...cjk, nowrap: true }], { lineWidth: 40 }).fragments.length, 1);
     const variable = readFileSync("fonts/SourceSans3[wght].ttf");
     const body = core.registerLayoutFont(variable);
     try {

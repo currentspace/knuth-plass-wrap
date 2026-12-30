@@ -10,6 +10,7 @@ export interface ParagraphOptions {
   font: string | ArrayBuffer;
   lang?: string;
   hyphenate?: boolean;
+  profile?: LayoutOptions["profile"];
   hz?: LayoutOptions["hz"];
   similarityDemerits?: number;
   liga?: boolean;
@@ -138,7 +139,7 @@ export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions
     const lines = layoutWithSharedFont(font.data, {
       text: input, fontSize, fontWeight: parseFloat(css.fontWeight), lineWidth: width,
       lang, dir: "ltr", liga, opsz, hyphenate: options.hyphenate,
-      similarityDemerits: options.similarityDemerits, hz: options.hz,
+      profile: options.profile, similarityDemerits: options.similarityDemerits, hz: options.hz,
     });
     if (!lines.length || lines.some((line) => line.missingGlyphs || line.overfull)) {
       native("Font coverage or line fit");

@@ -89,9 +89,10 @@ export function kp_break_pass(types, w, y, z, p, f, hy, hz, target_width, sim_de
  * @param {number} font_weight
  * @param {number} opsz
  * @param {number} ital
+ * @param {boolean} tex
  * @returns {any}
  */
-export function layout_paragraph(font_data, font_size_px, text, line_width, sim_dem, hyphenate, lang, dir, writing_mode, hz_min, hz_max, liga, font_weight, opsz, ital) {
+export function layout_paragraph(font_data, font_size_px, text, line_width, sim_dem, hyphenate, lang, dir, writing_mode, hz_min, hz_max, liga, font_weight, opsz, ital, tex) {
     const val6 = +font_size_px;
     const val7 = +line_width;
     const val8 = +sim_dem;
@@ -102,6 +103,7 @@ export function layout_paragraph(font_data, font_size_px, text, line_width, sim_
     const val13 = +font_weight;
     const val14 = +opsz;
     const val15 = +ital;
+    const val16 = +tex;
     let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
     try {
         ptr0 = passArray8ToWasm0(font_data, wasm.__wbindgen_malloc);
@@ -122,7 +124,7 @@ export function layout_paragraph(font_data, font_size_px, text, line_width, sim_
         if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
         throw e;
     }
-    const ret = wasm.layout_paragraph(ptr0, len0, val6, ptr1, len1, val7, val8, val9, ptr2, len2, ptr3, len3, ptr4, len4, val10, val11, val12, val13, val14, val15);
+    const ret = wasm.layout_paragraph(ptr0, len0, val6, ptr1, len1, val7, val8, val9, ptr2, len2, ptr3, len3, ptr4, len4, val10, val11, val12, val13, val14, val15, val16);
     return ret;
 }
 
@@ -142,9 +144,10 @@ export function layout_paragraph(font_data, font_size_px, text, line_width, sim_
  * @param {number} font_weight
  * @param {number} opsz
  * @param {number} ital
+ * @param {boolean} tex
  * @returns {any}
  */
-export function layout_paragraph_for_font(font_handle, font_size_px, text, line_width, sim_dem, hyphenate, lang, dir, writing_mode, hz_min, hz_max, liga, font_weight, opsz, ital) {
+export function layout_paragraph_for_font(font_handle, font_size_px, text, line_width, sim_dem, hyphenate, lang, dir, writing_mode, hz_min, hz_max, liga, font_weight, opsz, ital, tex) {
     const val5 = +font_handle;
     const val6 = +font_size_px;
     const val7 = +line_width;
@@ -156,6 +159,7 @@ export function layout_paragraph_for_font(font_handle, font_size_px, text, line_
     const val13 = +font_weight;
     const val14 = +opsz;
     const val15 = +ital;
+    const val16 = +tex;
     let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
     try {
         ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -173,7 +177,7 @@ export function layout_paragraph_for_font(font_handle, font_size_px, text, line_
         if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
         throw e;
     }
-    const ret = wasm.layout_paragraph_for_font(val5, val6, ptr0, len0, val7, val8, val9, ptr1, len1, ptr2, len2, ptr3, len3, val10, val11, val12, val13, val14, val15);
+    const ret = wasm.layout_paragraph_for_font(val5, val6, ptr0, len0, val7, val8, val9, ptr1, len1, ptr2, len2, ptr3, len3, val10, val11, val12, val13, val14, val15, val16);
     return ret;
 }
 
@@ -182,10 +186,12 @@ export function layout_paragraph_for_font(font_handle, font_size_px, text, line_
  * @param {any} styles
  * @param {number} width
  * @param {number} similarity
+ * @param {any} options
+ * @param {any} measured
  * @returns {any}
  */
-export function layout_runs(units, styles, width, similarity) {
-    const ret = wasm.layout_runs(units, styles, width, similarity);
+export function layout_runs(units, styles, width, similarity, options, measured) {
+    const ret = wasm.layout_runs(units, styles, width, similarity, options, measured);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -248,6 +254,19 @@ export function measure_word_width(font_data, font_size_px, text, liga, font_wei
     }
     const ret = wasm.measure_word_width(ptr0, len0, val3, ptr1, len1, val4, val5, val6, val7, val8);
     return ret;
+}
+
+/**
+ * @param {any} units
+ * @param {any} styles
+ * @returns {any}
+ */
+export function prepare_runs(units, styles) {
+    const ret = wasm.prepare_runs(units, styles);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**

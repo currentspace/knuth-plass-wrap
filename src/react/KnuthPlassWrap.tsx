@@ -110,6 +110,8 @@ export interface KnuthPlassWrapProps {
   opticalSizing?: "auto" | "none" | number;
   /** Enable automatic hyphenation. Default: false. */
   hyphenate?: boolean;
+  /** TeX line scoring or web defaults. */
+  profile?: "web" | "tex";
   /** Language tag for shaping and hyphenation (e.g. `"en-US"`, `"de"`).
    *  Regional tags fall back to their primary language dictionary. Default: `"en"`. */
   lang?: string;
@@ -117,7 +119,7 @@ export interface KnuthPlassWrapProps {
   dir?: "auto" | "ltr" | "rtl";
   /** CSS writing-mode metadata. KP optimization is horizontal-width based. */
   writingMode?: "horizontal-tb" | "vertical-rl" | "vertical-lr";
-  /** Enable similarity demerits. Default: true. */
+  /** Enable similarity demerits. Defaults to true in the web profile. */
   similarity?: boolean;
   /** Hz justification wdth axis range. */
   hz?: { min: number; max: number };
@@ -168,11 +170,12 @@ export function KnuthPlassWrap({
   color = "#2a2623",
   liga = true,
   opticalSizing = "auto",
+  profile = "web",
   hyphenate = false,
   lang = "en",
   dir = "auto",
   writingMode = "horizontal-tb",
-  similarity = true,
+  similarity = profile !== "tex",
   hz,
   className,
   style,
@@ -231,6 +234,7 @@ export function KnuthPlassWrap({
         liga,
         opsz: wasmOpsz,
         ital: wasmItal,
+        profile,
         hyphenate,
         lang,
         dir,
@@ -251,6 +255,7 @@ export function KnuthPlassWrap({
     liga,
     wasmOpsz,
     wasmItal,
+    profile,
     hyphenate,
     lang,
     dir,

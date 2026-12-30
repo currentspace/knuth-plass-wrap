@@ -12,7 +12,7 @@ test("hyphenation toggle changes real breakpoint output", async ({ page }) => {
     .count();
   expect(withHyphens).toBeGreaterThan(0);
 
-  await page.locator('input[type="checkbox"]').uncheck();
+  await page.locator('.check-control input').uncheck();
   await waitForEngines(page);
   await expect(page.locator("[data-hyphenated='true']")).toHaveCount(0);
   await expect(page.locator(".justif-hyphen")).toHaveCount(0);

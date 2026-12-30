@@ -25,8 +25,8 @@ when the font is no longer needed.
 
 Use `enhanceRichParagraph` for existing HTML or `KnuthPlassParagraph` for
 React 19. See the [examples](../README.md#rich-html). Open
-[the rich comparison](http://127.0.0.1:5173/?case=inline#live-lab) with
-`pnpm dev` running. Try changing the width and selecting part of the link.
+[the rich comparison](https://knuth-plass-wrap.current.space/?case=inline#live-lab).
+Try changing the width and selecting part of the link.
 
 ### How layout works
 
@@ -34,26 +34,46 @@ React 19. See the [examples](../README.md#rich-html). Open
    trailing source whitespace normally share a span. React renders these
    spans on both the server and client. Existing HTML keeps its authored
    elements while the controller splits text nodes.
-2. Read computed typography from the authored parents and match registered
-   font files. Load the selected faces and share their WASM handles.
-3. Call `layoutRuns` once with the styled text and explicit breaks. The
-   engine shapes adjacent pieces of a word together when their shaping
-   settings match. It uses the same active-node search as plain text.
-   The final ordinary space gets a widow penalty. A chosen space disappears
+2. Read computed typography from the authored parents. Without font
+   files, load the CSS fonts for the actual text and measure hidden spans
+   in one batch. With files, share WASM handles for the selected faces.
+3. Partition the styled runs at legal breaks. Browser measurement uses
+   the same WASM partition before supplying advances. Adjacent pieces
+   of a word share a shaping context when their settings match.
+   Both paths use the same active-node search as plain text.
+   The web profile assigns a penalty to the final ordinary space. A chosen space disappears
    from the line width. A chosen discretionary hyphen contributes its mark.
    Each retained gap stretches or shrinks in proportion to the advance of
-   its own font. Compression stops at 20%.
+   its own font. By default, the web profile allows 20% compression and
+   the TeX profile allows one third. Optional tracking is a signed em
+   value per line. The renderer scales it by each span’s own font size.
 4. Update span styles in place. Selected source spaces can wrap, and
    unselected spaces use `white-space: nowrap`. The browser fragments the
    original link. No algorithmic line break adds a text character or a
    `<br>`. The renderer reserves up to 1/60 CSS px per adjusted space,
-   capped at 0.25 px per line, to absorb fractional advance rounding.
-   It preserves the compression floor and the solver's chosen breaks.
+   capped at 0.25 px per line. On lines with optical edges or variable
+   widths it can reserve up to 0.45 px across spaces for axis and margin
+   rounding. It preserves the compression floor and the chosen breaks.
+   Emergency wrapping is suspended while a fitted layout is active.
 5. Check the painted rectangles of every visible unit with a DOM Range.
    The line must occupy one row, advance below the previous row and match
    its predicted width within 1 CSS px. On mismatch, clear layout styles
-   for the whole paragraph. Browser measurements never adjust the solver
-   or trigger a spacing correction pass.
+   for the whole paragraph. For a small residual on a justified line,
+   the renderer can first distribute up to 2 px across word spaces or
+   adjustable East Asian character boundaries, with a
+   cap of 0.5 px per gap and the same compression floor. It batches one
+   correction and checks the result again. Measured widths never change
+   the solver’s chosen breaks.
+
+Set `hyphenate: true` to load available language dictionaries. The HTML
+adapter reads the nearest `lang` and honors `hyphens: none` and
+`white-space: nowrap`. The headless API uses preloaded dictionaries.
+Missing dictionaries leave authored breaks available. Dictionary divisions
+stay inside complete words. Text split across styled elements needs
+explicit break hints. The renderer uses stable syllable spans and an empty
+`<wbr>` at the chosen opportunity. A CSS pseudo-element draws the mark.
+Author soft hyphens stay in the source, with their browser-selected
+display suppressed while enhanced.
 
 Copying within one paragraph removes internal wrappers from the clipboard
 HTML and retains the selected original text. An authored `<br>` contributes
@@ -62,10 +82,63 @@ The controller reacts to width changes and font loading. Call
 `await controller.refresh()` after changing CSS without resizing. Call
 `controller.destroy()` when removing the view. React manages cleanup itself.
 
+### Choosing a measurement method
+
+`enhanceRichParagraph(element)` and `<KnuthPlassParagraph>` use the
+browser’s computed [font stack](https://www.w3.org/TR/css-fonts-4/#font-matching-algorithm)
+when you supply no files. Set `measurement: "browser"` to request that
+behavior explicitly. Probes preserve the language, direction, feature
+settings, weight, width, size and variation settings of the surrounding
+text. Measurements are cached by text and style across resizes and
+invalidated on font loads. CSS fallback can vary by device and the
+browser does not report missing glyphs to this path. Use a font stack
+with coverage for the scripts you publish.
+
+Supplying `font` or `fonts` selects registered files by default. This
+mode uses the first available matching family in CSS order and shares
+the file between shaping and painting. Missing glyphs in that face
+trigger native wrapping. For repeatable headless layout use `layoutRuns`
+with the same files and explicit style values.
+
+### Optical margins and variable widths
+
+`opticalMargin` is off by default. `true` enables the full punctuation
+table and a number from 0 to 1 scales its effect. The solver discounts
+a fraction of the edge glyph advance at each candidate break. For
+example, opening quotes can hang by 65% of their advance and final
+commas by 75%. The renderer leaves fixed padding and borders inside
+the column and avoids pushing a short final line toward the far edge.
+Leave room outside the measure for protruding marks. These are
+advance-based heuristics. They do not measure ink outlines or reproduce
+a font-specific microtype table. See also the
+[CSS hanging punctuation model](https://www.w3.org/TR/css-text-3/#hanging-punctuation-property).
+
+Set `hz: { min: 96, max: 104 }` to vary registered faces with a `wdth`
+axis. The range is intersected with each face’s actual axis limits.
+A static face or one whose starting width is outside that range stays
+fixed. The solver uses measured endpoint advances to estimate available
+stretch and shrink. It then shapes the selected instance again, refits
+the remaining slack and checks for overflow. This costs extra shaping
+work. Browser measurement preserves authored CSS widths and ignores `hz`.
+
 ### Supported content
 
-Use horizontal LTR Latin, Greek or Cyrillic text with normal HTML space
-collapsing. The supported inline tags are `a`, `span`, `em`, `strong`, `b`,
+Use horizontal text with normal HTML space collapsing. Latin, Greek
+and Cyrillic support word-based layout. For Chinese, Japanese and
+Korean, ICU4X finds [Unicode line boundaries](https://www.unicode.org/reports/tr14/)
+on the combined paragraph, including punctuation on either side of
+a link. Permitted boundaries can receive extra spacing and break
+without a hyphen. This is a horizontal Unicode baseline. Language-specific
+publishing conventions and every CSS line-break mode are outside its scope.
+
+Single-direction Arabic and Hebrew require browser measurement and
+a matching `dir="rtl"`. Set `lang` on the paragraph so the browser can
+select appropriate forms. The browser handles joining and visual order.
+The adapter uses word spacing and disables tracking and hyphenation.
+Mixed-direction paragraphs and explicit directional controls use
+native wrapping.
+
+The supported inline tags are `a`, `span`, `em`, `strong`, `b`,
 `i`, `code`, `mark`, `small`, `abbr`, `time`, `cite`, `kbd`, `samp`, `var`,
 `br` and `wbr`. React also accepts strings, numbers, arrays and fragments.
 Use explicit nowrap scopes for phrases and U+00AD for discretionary
@@ -74,11 +147,85 @@ Generic rules for every descendant span can affect the internal units.
 
 Native wrapping handles opaque React components, editable text, controls,
 media, unsupported scripts, mixed directions, vertical writing, generated
-content, positioned or non-inline descendants, inline box edges and
-unsupported font settings. A missing face or glyph and an indivisible word
-wider than the measure also select native wrapping. Rich layout currently
-uses explicit break hints and HTML spaces. The plain renderer additionally
-supports automatic hyphenation, UAX #14 and per-line width-axis adjustment.
+content, positioned or non-inline descendants and unsupported font settings.
+Horizontal padding and borders work with sliced decoration and text at
+both edges. Inline margins, cloned decoration and edge whitespace on a
+decorated span select native wrapping. An indivisible word wider than
+the measure also selects native wrapping.
+
+## TeX reference
+
+Use `profile: "tex"` to compare paragraph layout against LuaLaTeX. The
+same option works on both HTML adapters, plain and styled layout functions
+and the React APIs. The web profile remains the default. TeX mode uses
+[TeX’s integer badness and demerits](https://raw.githubusercontent.com/TeX-Live/texlive-source/trunk/texk/web2c/tex.web),
+fitness thresholds of 12 and 99, and TeX’s ordering of equally scored
+paths. The solver accounts for a discretionary mark at the end of a line
+and for lost kerning at the start of the continuation.
+
+The comparison uses LuaHBTeX 1.24.0 from TeX Live 2026, fontspec and
+HarfBuzz. The engine gets the same TTFs, axis coordinates and source text.
+One CSS pixel is 72.27/96 TeX points. The template sets French spacing,
+zero indent, no emergency stretch, pretolerance −1, tolerance 10,000,
+line penalty 10, hyphen penalty 50, adjacent and double-hyphen demerits
+10,000 and final-hyphen demerits 5,000. There is no expansion, protrusion
+or tracking. These settings allow very loose lines in narrow columns,
+including a single word. This is a controlled comparison with one
+configuration of TeX. A document class, different language patterns or
+the microtype package can change the result.
+
+The generator reads LuaTeX’s line boxes after paragraph breaking. It checks
+the emitted glyphs against the source and records each UTF-16 endpoint
+and natural advance before justification. It never calls the local solver.
+The six samples cover Source Sans 3, EB Garamond, Literata with optical
+sizing, authored discretionaries, bold and DM Mono in one paragraph,
+and automatic English hyphenation. Only the English sample uses automatic
+patterns. The mixed sample uses a fixed, unbreakable code phrase.
+
+| Check | What runs |
+| --- | --- |
+| `pnpm test:tex` | Test the built package against 90 recorded layouts at widths 240–520 px in 20 px steps. No TeX installation required. |
+| `pnpm test:rich` | Check DOM offsets, painted geometry and teardown against those 90 layouts in Chromium, Firefox and WebKit. |
+| `pnpm reference:tex --check` | With LuaLaTeX installed, independently regenerate and compare the recorded data. Omit `--check` to update the file. |
+| `pnpm test:tex --sweep` | Run LuaLaTeX at all 266 intervening integer widths and compare 1,596 additional layouts without rewriting the file. Add `--details` for mismatches. |
+
+On these six samples, `layoutRuns` matched all 9,924 internal breaks in
+1,686 layouts. The largest absolute advance difference across 11,610
+lines was 0.0004 CSS px to four decimal places. The test allows 0.01 px.
+The single-font path matched the breaks for the 1,405 applicable layouts.
+It shapes a literal hyphen with the whole painted line, whereas TeX can
+insert a separately shaped mark. The largest difference there was 0.4417 px,
+with a test limit of 0.5 px. These measurements compare advances. Actual
+browser paint has a separate geometry check and can differ by device and
+font rasterizer.
+
+## Web comparison
+
+`pnpm compare:justif` runs the Rich HTML example after `pnpm build:demo`.
+For each width the same DOM Range reader measures both panes. It counts
+chosen hyphens and checks whether the original link is still mounted.
+It reports fallback widths separately. `--details` includes individual
+widths. The test uses an unpadded code sample, 17 px Source Sans 3, DM Mono
+and Justif 0.10.0. Both engines enhanced all 135 pairs across three
+settings, 15 widths and Chromium, Firefox and WebKit.
+
+| Median of the widest gaps before the final line | Local (CSS px) | Justif (CSS px) |
+| --- | ---: | ---: |
+| Matched space settings, manual breaks | 13.52 | 16.48–18.32 |
+| Product features, manual breaks | 5.42–5.43 | 9.10–9.13 |
+| Product features, English patterns | 4.72–4.84 | 5.37–5.92 |
+
+Ranges span browser engines. Product mode sets local tracking up to
+0.03 em, a final-line target of 33%, one-third shrink, optical margins and a pull of 0.7.
+Justif uses its own product settings. With English enabled, the local
+sample used 12 hyphen breaks and had two endings below 33% across the
+15 widths in each browser. Justif used 23 and had four short endings.
+This one sample cannot rank overall typography. Inspect the distribution
+of spaces, tracking and chosen words together. The web lab also exposes
+inline padding, borders and link identity. The separate
+[typography lab](https://knuth-plass-wrap.current.space/#typography) lets you switch
+between a supplied variable font and browser-selected fonts, toggle
+optical margins and try five additional languages.
 
 ## What the optimizer minimizes
 
@@ -89,7 +236,7 @@ keeps the cheapest path for each fitness class at each break. Whether
 the break adds a hyphen is already determined by that position. The
 numeric API and high-level layout now share this implementation.
 
-Badness grows with the cube of the adjustment ratio. Costs also account
+In the default web profile, badness grows with the cube of the adjustment ratio. Costs also account
 for adjacent fitness changes, consecutive hyphens and leaving the last
 word alone. A discarded space after a penalty has no width on the next
 line. A discretionary hyphen contributes width only at its own break.
@@ -115,7 +262,7 @@ partition the original JS string in UTF-16 code units. A generated
 hyphen has no source character. The plain paragraph adapter uses those
 ranges when copying a selection entirely inside a paragraph.
 
-For optional width-axis adjustment, set `hz` to a range surrounding
+For plain-text width-axis adjustment, set `hz` to a range surrounding
 100 that the supplied font supports. The solver estimates capacity at
 the endpoints. It then shapes each chosen line as a whole at the final
 axis setting, including kerning and any visible hyphen. It searches
@@ -174,7 +321,14 @@ monospace face in Chromium, Firefox and WebKit. It checks a single
 multiline link through SSR, hydration, width changes, fallback and recovery.
 It covers listener and ref identity, focus, selection, a simulated copy
 event in both clipboard formats, source edits and forced geometry mismatches.
-The browser search API is exercised where available. Native browser UI,
+Additional cases check optical margins, the Roboto Flex width axis, a
+failed registered family, CSS fallback stacks, Japanese, Chinese, Korean,
+Arabic and Hebrew across four widths, both with and without optical
+margins. A local check of the typography lab exercised seven specimens
+at four widths each in Chromium, Firefox, WebKit and native Safari 27.4.
+All 112 combinations returned enhanced layouts on the test Mac. Results
+for CSS stacks depend on the installed fonts. The browser search API
+is exercised where available. Native browser UI,
 screen readers and physical mobile devices require separate manual checks.
 
 ```sh

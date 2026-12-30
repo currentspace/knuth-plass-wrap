@@ -7,12 +7,12 @@ test.describe("comparison site smoke tests", () => {
     await page.goto("/");
   });
 
-  test("loads the editorial comparison and both released engines", async ({
+  test("loads the editorial comparison and both comparison builds", async ({
     page,
   }) => {
-    await expect(page).toHaveTitle(/knuth-plass-wrap vs Justif/);
+    await expect(page).toHaveTitle(/knuth-plass-wrap .*LuaLaTeX.*Justif/);
     await expect(page.getByRole("heading", { level: 1 })).toContainText(
-      "Same paragraph. Two philosophies.",
+      "Knuth–Plass in the browser.",
     );
     await waitForEngines(page);
     await expect(page.getByTestId("local-line")).toHaveCount(9);

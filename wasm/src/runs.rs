@@ -1,6 +1,7 @@
 // Styled input uses the same active-node search as the single-font API.
 // Each source unit has one identity across every candidate line and reflow.
 use super::*;
+use read_fonts::TableProvider;
 use serde::Deserialize;
 
 #[derive(Deserialize, PartialEq)]
@@ -14,25 +15,34 @@ struct Style {
     ital: f64,
     lang: String,
     liga: bool,
+    hyphenate: bool,
+    nowrap: bool,
+    #[serde(skip)]
+    limits: Option<(f64, f64)>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 enum Break {
+    #[default]
     None,
+    Unicode,
     Space,
     Wbr,
     SoftHyphen,
+    Hyphen,
     Hard,
     End,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Unit {
     style: Option<usize>,
     text: String,
     gap: bool,
     opportunity: Break,
+    leading: f64,
+    trailing: f64,
 }
 
 #[derive(Default)]
@@ -40,25 +50,242 @@ struct Metrics {
     width: f64,
     gap: f64,
     hyphen: f64,
+    post_break: f64,
+    em: f64,
+    size: f64,
     missing: bool,
+    start: f64,
+    end: f64,
+    inter: f64,
+    grow: f64,
+    compress: f64,
+    wdth: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Line {
     start: usize,
     end: usize,
     natural_width: f64,
+    optical_start: f64,
+    optical_end: f64,
+    break_kind: Break,
+    widths: Vec<f64>,
+    inter_character: Vec<f64>,
     gaps: Vec<f64>,
-    ratio: f64,
+    adjustments: Vec<f64>,
+    tracking: f64,
+    adjustment: f64,
     missing_glyphs: bool,
     overfull: bool,
+}
+
+#[derive(Serialize)]
+struct Output {
+    #[serde(rename = "primarySpace")]
+    primary_space: f64,
+    lines: Vec<Line>,
+    // Extra boundaries only, in source unit order and UTF-16 offsets.
+    splits: Vec<(usize, usize)>,
+}
+
+fn east_asian(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11ff | 0x2e80..=0x30ff | 0x3100..=0x31ff |
+        0x3400..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0xff01..=0xffef |
+        0x20000..=0x323af)
+}
+
+// Segment the entire paragraph, not each inline separately. An opening
+// bracket or a combining mark can live in a different element from its base.
+fn unicode_breaks(input: &[Unit], styles: &[Style]) -> HashMap<usize, Vec<usize>> {
+    let mut result = HashMap::new();
+    if !input.iter().any(|u| u.text.chars().any(east_asian)) {
+        return result;
+    }
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for (i, unit) in input.iter().enumerate() {
+        let start = text.len();
+        text.push_str(&unit.text);
+        if text.len() > start {
+            spans.push((start, text.len(), i));
+        }
+        if unit.gap {
+            text.push(' ');
+        }
+        match unit.opportunity {
+            Break::Hard => text.push('\n'),
+            Break::Wbr => text.push('\u{200b}'),
+            Break::SoftHyphen => text.push('\u{ad}'),
+            _ => {}
+        }
+    }
+    let mut pos = 0;
+    for boundary in LineSegmenter::new_auto(Default::default())
+        .segment_str(&text)
+        .skip(1)
+    {
+        while pos < spans.len() && spans[pos].1 < boundary {
+            pos += 1;
+        }
+        let Some(&(start, end, i)) = spans.get(pos) else {
+            break;
+        };
+        let u = &input[i];
+        if boundary <= start
+            || boundary >= text.len()
+            || (boundary == end && (u.gap || u.opportunity != Break::None))
+            || u.style.and_then(|s| styles.get(s)).is_none_or(|s| s.nowrap)
+            || (boundary == end && input.get(i + 1).is_some_and(|next| next.style.is_none()))
+        {
+            continue;
+        }
+        let left = text[..boundary].chars().next_back();
+        let right = text[boundary..].chars().next();
+        if left.is_some_and(east_asian) || right.is_some_and(east_asian) {
+            result
+                .entry(i)
+                .or_insert_with(Vec::new)
+                .push(boundary - start);
+        }
+    }
+    result
+}
+
+fn expand(input: Vec<Unit>, styles: &[Style]) -> (Vec<Unit>, Vec<(usize, usize)>) {
+    let mut boundaries = unicode_breaks(&input, styles);
+    let mut units = Vec::with_capacity(input.len());
+    let mut splits = Vec::new();
+    let mut word_start = true;
+    let mut input = input.into_iter().enumerate().peekable();
+    while let Some((i, mut unit)) = input.next() {
+        // Never treat part of a word split by markup or authored
+        // discretionaries as an independent dictionary word.
+        let boundary = unit.gap || matches!(unit.opportunity, Break::Hard | Break::End);
+        let complete = word_start
+            && (boundary
+                || input.peek().is_some_and(|(_, next)| {
+                    (next.text.is_empty() && next.gap) || next.opportunity == Break::Hard
+                }));
+        word_start = boundary;
+        let mut cuts = boundaries.remove(&i).unwrap_or_default();
+        let kind = if cuts.is_empty() {
+            Break::Hyphen
+        } else {
+            Break::Unicode
+        };
+        if let Some(style) = unit.style.and_then(|index| styles.get(index)) {
+            if cuts.is_empty()
+                && style.hyphenate
+                && complete
+                && unit.opportunity != Break::SoftHyphen
+            {
+                let parts = dictionary_parts(&unit.text, &style.lang);
+                let mut end = 0;
+                for piece in parts.iter().take(parts.len().saturating_sub(1)) {
+                    end += piece.len();
+                    cuts.push(end);
+                }
+            }
+        }
+        let mut start = 0;
+        let mut offset = 0;
+        for end in cuts {
+            if end == unit.text.len() {
+                unit.opportunity = kind;
+                continue;
+            }
+            let text = &unit.text[start..end];
+            offset += text.encode_utf16().count();
+            splits.push((i, offset));
+            units.push(Unit {
+                text: text.into(),
+                style: unit.style,
+                gap: false,
+                opportunity: kind,
+                leading: unit.leading,
+                trailing: 0.,
+            });
+            unit.leading = 0.;
+            start = end;
+        }
+        if start > 0 {
+            unit.text.drain(..start);
+        }
+        units.push(unit);
+    }
+    (units, splits)
+}
+
+// A fractional margin uses the actual glyph advance in its own face.
+// Keep decorated inline edges inside the measure.
+fn optical_weights(unit: &Unit) -> (f64, f64) {
+    let left = match unit.text.chars().next() {
+        Some('“' | '‘' | '«' | '‹' | '"' | '\'' | '「' | '『' | '《' | '〈') => 0.65,
+        Some('(' | '[' | '（' | '【') => 0.35,
+        _ => 0.,
+    };
+    let right = match unit.text.chars().next_back() {
+        Some('.' | ',' | '،' | '۔' | '。' | '、' | '，' | '．') => 0.75,
+        Some('”' | '’' | '»' | '›' | '"' | '\'' | '」' | '』' | '》' | '〉') => 0.65,
+        Some(':' | ';' | '؛' | '؟' | '!' | '?' | ')' | ']' | '！' | '？' | '）' | '】' | '-') => {
+            0.35
+        }
+        Some('—' | '–') => 0.2,
+        _ => 0.,
+    };
+    (
+        if unit.leading > 0. { 0. } else { left },
+        if unit.trailing > 0. { 0. } else { right },
+    )
+}
+
+impl Metrics {
+    fn edges(&mut self, u: &Unit, amount: f64, first: f64, last: f64) {
+        if u.opportunity == Break::Unicode {
+            self.inter = self.size * 0.1;
+        }
+        if amount == 0. {
+            return;
+        }
+        let (left, right) = optical_weights(u);
+        self.start = (left * first * amount).min(self.width.max(0.));
+        self.end = if matches!(u.opportunity, Break::Hyphen | Break::SoftHyphen) {
+            self.hyphen.max(0.) * 0.35 * amount
+        } else {
+            (right * last * amount).min(self.width.max(0.))
+        };
+    }
+}
+
+impl Style {
+    fn width(&self, fraction: f64) -> f64 {
+        let Some((low, high)) = self.limits else {
+            return self.stretch;
+        };
+        let limit = if fraction < 0. { low } else { high };
+        self.stretch + (limit - self.stretch) * fraction.abs()
+    }
+}
+
+fn axis_limits(style: &Style, font: &RegisteredFont, opts: Options) -> Option<(f64, f64)> {
+    let face = FontRef::new(&font.data).ok()?;
+    let axes = face.fvar().ok()?.axes().ok()?;
+    let axis = axes
+        .iter()
+        .find(|axis| axis.axis_tag() == Tag::new(b"wdth"))?;
+    let min = opts.hz_min.max(axis.min_value().to_f32() as f64);
+    let max = opts.hz_max.min(axis.max_value().to_f32() as f64);
+    (min < max && (min..=max).contains(&style.stretch)).then_some((min, max))
 }
 
 fn measure(
     units: &[Unit],
     styles: &[Style],
     fonts: &mut HashMap<u32, RegisteredFont>,
+    opts: Options,
+    fraction: f64,
 ) -> Result<Vec<Metrics>, &'static str> {
     let mut result = Vec::with_capacity(units.len());
     // Preparing the variable-axis instance per word is unnecessary for
@@ -67,26 +294,21 @@ fn measure(
     let mut prefix = String::new();
     let mut prefix_width = 0.0;
     let mut previous = None;
-    for unit in units {
+    for (position, unit) in units.iter().enumerate() {
         let Some(index) = unit.style else {
             result.push(Metrics::default());
             previous = None;
             continue;
         };
         let style = styles.get(index).ok_or("Unknown run style")?;
+        let wdth = style.width(fraction);
         let entry = fonts
             .get_mut(&style.font)
             .ok_or("Unknown layout font handle")?;
         let font = FontRef::new(&entry.data).map_err(|_| "Invalid layout font")?;
         let shaper = entry.shaper.as_ref().ok_or("Invalid shaper")?;
         let instance = instances.entry(index).or_insert_with(|| {
-            axis_instance(
-                &font,
-                style.font_weight,
-                style.opsz,
-                style.ital,
-                style.stretch,
-            )
+            axis_instance(&font, style.font_weight, style.opsz, style.ital, wdth)
         });
         let mut env = ShapeEnv {
             font_ref: &font,
@@ -103,35 +325,175 @@ fn measure(
         };
         // A style-neutral inline boundary is not a shaping boundary. Use the
         // change in prefix advance so kerning and ligatures survive links.
-        if previous != Some(style) {
+        if previous != Some(style) || unit.leading > 0.0 {
             prefix.clear();
             prefix_width = 0.0;
         }
         prefix.push_str(&unit.text);
-        let m = env.metrics(Some(instance), &prefix, style.stretch);
+        let m = env.metrics(Some(instance), &prefix, wdth);
         let mut metrics = Metrics {
-            width: m.advance - prefix_width,
+            width: m.advance - prefix_width + unit.leading + unit.trailing,
+            em: unit.text.chars().count() as f64 * style.font_size,
+            size: style.font_size,
+            wdth,
             missing: m.missing,
             ..Metrics::default()
         };
         if unit.gap {
-            let space = env.metrics(Some(instance), " ", style.stretch);
+            let space = env.metrics(Some(instance), " ", wdth);
             metrics.gap = space.advance;
             metrics.missing |= space.missing;
         }
-        if unit.opportunity == Break::SoftHyphen {
-            let hyphen = env.metrics(Some(instance), &format!("{prefix}-"), style.stretch);
-            metrics.hyphen = hyphen.advance - m.advance;
+        if matches!(unit.opportunity, Break::SoftHyphen | Break::Hyphen) {
+            let next = units
+                .get(position + 1)
+                .filter(|next| next.style == unit.style);
+            let (hyphen, post_break) = env.hyphen(
+                Some(instance),
+                &prefix,
+                m.advance,
+                wdth,
+                next.map_or("", |u| u.text.as_str()),
+                opts.tex,
+            );
+            metrics.hyphen = hyphen.advance;
+            metrics.post_break = post_break;
             metrics.missing |= hyphen.missing;
         }
-        previous = (!unit.gap && unit.opportunity == Break::None).then_some(style);
+        let mut first = 0.;
+        let mut last = 0.;
+        if opts.optical_margin > 0. {
+            let (left, right) = optical_weights(unit);
+            if left > 0. {
+                first = env.shape(
+                    Some(instance),
+                    &unit.text.chars().next().unwrap().to_string(),
+                    wdth,
+                );
+            }
+            if right > 0. {
+                last = env.shape(
+                    Some(instance),
+                    &unit.text.chars().next_back().unwrap().to_string(),
+                    wdth,
+                );
+            }
+        }
+        metrics.edges(unit, opts.optical_margin, first, last);
+        previous = (!unit.gap
+            && unit.trailing == 0.0
+            && matches!(
+                unit.opportunity,
+                Break::None | Break::Hyphen | Break::SoftHyphen
+            ))
+        .then_some(style);
         prefix_width = m.advance;
         result.push(metrics);
     }
     Ok(result)
 }
 
-fn solve(units: &[Unit], metrics: &[Metrics], target: f64, similarity: f64) -> Vec<Line> {
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Options {
+    tracking: f64,
+    last_line_min_width: f64,
+    tex: bool,
+    stretch: f64,
+    shrink: f64,
+    pull: f64,
+    optical_margin: f64,
+    hz_min: f64,
+    hz_max: f64,
+    #[serde(skip)]
+    primary_space: f64,
+}
+
+impl Options {
+    fn gap(self, natural: f64) -> f64 {
+        natural - (natural - self.primary_space).max(0.) * self.pull
+    }
+}
+
+impl Line {
+    fn fit(&mut self, spans: &[Metrics], target: f64, kind: Break, opts: Options) {
+        let last = spans.last().unwrap();
+        let internal = &spans[..spans.len() - 1];
+        let natural_gaps = internal.iter().map(|m| m.gap).sum::<f64>();
+        let gaps = internal.iter().map(|m| opts.gap(m.gap)).sum::<f64>();
+        let hyphen = matches!(kind, Break::Hyphen | Break::SoftHyphen);
+        let mark = if hyphen { last.hyphen } else { 0.0 };
+        let width = spans.iter().map(|m| m.width).sum::<f64>() + gaps + mark;
+        let left = spans.iter().find(|m| m.em > 0.).map_or(0., |m| m.start);
+        let mut right = spans.iter().rfind(|m| m.em > 0.).map_or(0., |m| m.end);
+        let ragged = matches!(kind, Break::Hard | Break::End);
+        if ragged {
+            right = right.min((width - left - target).max(0.));
+        }
+        let slack = target - width + left + right;
+        let slack = if ragged { slack.min(0.) } else { slack };
+        let em = spans.iter().map(|m| m.em).sum::<f64>()
+            + internal
+                .iter()
+                .filter(|m| m.gap > 0.)
+                .map(|m| m.size)
+                .sum::<f64>()
+            + if hyphen { last.size } else { 0.0 };
+        let flex = if slack < 0. {
+            opts.shrink
+        } else {
+            opts.stretch
+        };
+        let inter = if slack > 0. {
+            internal.iter().map(|m| m.inter).sum::<f64>()
+        } else {
+            0.
+        };
+        let capacity = gaps * flex + inter + em * opts.tracking;
+        let tracking = if capacity > 0. {
+            (slack / capacity).clamp(-1., 1.) * opts.tracking
+        } else {
+            0.
+        };
+        let remaining = slack - tracking * em;
+        let inter_ratio = if inter > 0. {
+            remaining / (inter + gaps * flex)
+        } else {
+            0.
+        };
+        let ratio = if gaps > 0. {
+            ((remaining - inter_ratio * inter) / gaps).max(-opts.shrink)
+        } else {
+            0.
+        };
+        self.natural_width = width + natural_gaps - gaps;
+        self.optical_start = left;
+        self.optical_end = right;
+        self.break_kind = kind;
+        self.widths = spans.iter().map(|m| m.wdth).collect();
+        self.inter_character = spans.iter().map(|m| m.inter * inter_ratio).collect();
+        *self.inter_character.last_mut().unwrap() = 0.;
+        self.tracking = tracking;
+        self.adjustment = tracking * em + ratio * gaps + gaps - natural_gaps + inter * inter_ratio;
+        self.overfull = self.natural_width + self.adjustment - left - right > target + 0.1;
+        self.missing_glyphs = spans.iter().any(|m| m.missing);
+        self.gaps = spans.iter().map(|m| m.gap).collect();
+        *self.gaps.last_mut().unwrap() = 0.;
+        self.adjustments = self
+            .gaps
+            .iter()
+            .map(|&g| opts.gap(g) * (1. + ratio) - g)
+            .collect();
+    }
+}
+
+fn solve(
+    units: &[Unit],
+    metrics: &[Metrics],
+    target: f64,
+    similarity: f64,
+    opts: Options,
+) -> Vec<Line> {
     let mut result = Vec::new();
     let mut begin = 0;
     for (last, unit) in units.iter().enumerate() {
@@ -142,6 +504,7 @@ fn solve(units: &[Unit], metrics: &[Metrics], target: f64, similarity: f64) -> V
         let last_space = (begin..last)
             .rev()
             .find(|&i| units[i].opportunity == Break::Space);
+        let mut end_hang = 0.;
         for i in begin..=last {
             let m = &metrics[i];
             let u = &units[i];
@@ -152,14 +515,21 @@ fn solve(units: &[Unit], metrics: &[Metrics], target: f64, similarity: f64) -> V
                 ..Item::default()
             };
             if !u.text.is_empty() {
-                items.push(item(T_BOX, m.width));
+                end_hang = m.end;
+                items.push(Item {
+                    optical: m.start,
+                    hy: opts.tracking * m.em + m.grow,
+                    hz: opts.tracking * m.em + m.compress,
+                    ..item(T_BOX, m.width)
+                });
             }
             if i == last {
                 break;
             }
             if u.gap {
-                if u.opportunity == Break::None || Some(i) == last_space {
+                if u.opportunity == Break::None || (!opts.tex && Some(i) == last_space) {
                     items.push(Item {
+                        optical: end_hang,
                         p: if u.opportunity == Break::None {
                             INF
                         } else {
@@ -168,16 +538,29 @@ fn solve(units: &[Unit], metrics: &[Metrics], target: f64, similarity: f64) -> V
                         ..item(T_PEN, 0.0)
                     });
                 }
+                let factor = space_factor(&u.text, opts.tex);
                 items.push(Item {
-                    y: m.gap * 0.5,
-                    z: m.gap * SPACE_SHRINK_RATIO,
-                    ..item(T_GLUE, m.gap)
+                    optical: end_hang,
+                    y: opts.gap(m.gap) * opts.stretch * factor + m.size * opts.tracking,
+                    z: opts.gap(m.gap) * opts.shrink / factor + m.size * opts.tracking,
+                    ..item(T_GLUE, opts.gap(m.gap))
                 });
-            } else if matches!(u.opportunity, Break::SoftHyphen | Break::Wbr) {
-                let hyphen = u.opportunity == Break::SoftHyphen;
+            } else if u.opportunity == Break::Unicode {
+                items.push(Item {
+                    y: m.inter,
+                    optical: end_hang,
+                    ..item(T_GLUE, 0.)
+                });
+            } else if matches!(
+                u.opportunity,
+                Break::SoftHyphen | Break::Hyphen | Break::Wbr
+            ) {
+                let hyphen = u.opportunity != Break::Wbr;
                 items.push(Item {
                     f: u8::from(hyphen),
                     p: if hyphen { HYPHEN_PENALTY } else { 0.0 },
+                    post_break: m.post_break,
+                    optical: end_hang,
                     ..item(T_PEN, m.hyphen)
                 });
             }
@@ -185,42 +568,82 @@ fn solve(units: &[Unit], metrics: &[Metrics], target: f64, similarity: f64) -> V
         items.push(Item {
             t: T_PEN,
             p: -INF,
+            optical: end_hang,
             source_end: last + 1,
             ..Item::default()
         });
-        let (mut breaks, emergency) = kp_break_internal(&items, target, similarity, 0.0, 0.0);
+        let search = |extra| {
+            kp_break_with_ending(
+                &items,
+                target,
+                similarity,
+                extra,
+                0.0,
+                target * opts.last_line_min_width,
+                opts.tex,
+            )
+        };
+        let (mut breaks, emergency) = search(0.);
         if emergency {
-            breaks = kp_break_internal(&items, target, similarity, target * 0.5, 0.0).0;
+            breaks = search(target * 0.5).0;
         }
         for b in breaks {
             let end = items[b].source_end;
-            let spans = &metrics[begin..end];
-            let gaps = spans[..spans.len() - 1].iter().map(|m| m.gap).sum::<f64>();
-            // Glue at the line boundary collapses. Only a discretionary
-            // penalty (soft hyphen) contributes its width at that boundary.
-            let mark = if items[b].t == T_PEN { items[b].w } else { 0.0 };
-            let width = spans.iter().map(|m| m.width).sum::<f64>() + gaps + mark;
-            let slack = target - width;
-            let ratio = if gaps <= 0.0 || (slack >= 0.0 && end == last + 1) {
-                0.0
-            } else {
-                (slack / gaps).max(-SPACE_SHRINK_RATIO)
-            };
-            let mut widths: Vec<_> = spans.iter().map(|m| m.gap).collect();
-            *widths.last_mut().unwrap() = 0.0;
-            result.push(Line {
+            let mut line = Line {
                 start: begin,
                 end,
-                natural_width: width,
-                gaps: widths,
-                ratio,
-                missing_glyphs: spans.iter().any(|m| m.missing),
-                overfull: width + ratio * gaps > target + 0.1,
-            });
+                ..Line::default()
+            };
+            line.fit(
+                &metrics[begin..end],
+                target,
+                units[end - 1].opportunity,
+                opts,
+            );
+            result.push(line);
             begin = end;
         }
     }
     result
+}
+
+// CSS stacks use the same segmentation and search as registered fonts.
+// Expose the partition once so the browser can batch all DOM reads before
+// returning advances. File-backed layout stays a single WASM call.
+#[wasm_bindgen]
+pub fn prepare_runs(units: JsValue, styles: JsValue) -> Result<JsValue, JsValue> {
+    let styles: Vec<Style> = serde_wasm_bindgen::from_value(styles)?;
+    let input = serde_wasm_bindgen::from_value(units)?;
+    Ok(serde_wasm_bindgen::to_value(&expand(input, &styles))?)
+}
+
+fn width_fraction(spans: &[Metrics], line: &Line, width: f64, opts: Options) -> f64 {
+    let inner = &spans[..spans.len() - 1];
+    let gaps = inner.iter().map(|m| opts.gap(m.gap)).sum::<f64>();
+    let pull = inner.iter().map(|m| m.gap).sum::<f64>() - gaps;
+    let slack = width + line.optical_start + line.optical_end - line.natural_width + pull;
+    if slack >= 0. && matches!(line.break_kind, Break::End | Break::Hard) {
+        return 0.;
+    }
+    let axis = spans
+        .iter()
+        .map(|m| if slack < 0. { m.compress } else { m.grow })
+        .sum::<f64>();
+    if axis < 0.001 {
+        return 0.;
+    }
+    let glue = if slack < 0. {
+        gaps * opts.shrink
+    } else {
+        gaps * opts.stretch + inner.iter().map(|m| m.inter).sum::<f64>()
+    };
+    let em = spans.iter().map(|m| m.em).sum::<f64>()
+        + inner
+            .iter()
+            .filter(|m| m.gap > 0.)
+            .map(|m| m.size)
+            .sum::<f64>();
+    (slack / (axis + glue + opts.tracking * em)).clamp(-1., 1.)
 }
 
 #[wasm_bindgen]
@@ -229,19 +652,220 @@ pub fn layout_runs(
     styles: JsValue,
     width: f64,
     similarity: f64,
+    options: JsValue,
+    measured: JsValue,
 ) -> Result<JsValue, JsValue> {
     let units: Vec<Unit> = serde_wasm_bindgen::from_value(units)?;
-    let styles: Vec<Style> = serde_wasm_bindgen::from_value(styles)?;
-    let metrics =
-        FONT_REGISTRY.with(|registry| measure(&units, &styles, &mut registry.borrow_mut()))?;
-    Ok(serde_wasm_bindgen::to_value(&solve(
-        &units, &metrics, width, similarity,
-    ))?)
+    let mut styles: Vec<Style> = serde_wasm_bindgen::from_value(styles)?;
+    let mut opts: Options = serde_wasm_bindgen::from_value(options)?;
+    if !measured.is_undefined() {
+        let advances: Vec<[f64; 6]> = serde_wasm_bindgen::from_value(measured)?;
+        if units.len() != advances.len() {
+            return Err("Invalid CSS measurements".into());
+        }
+        let mut metrics = Vec::with_capacity(units.len());
+        for (u, [width, gap, hyphen, post_break, first, last]) in units.iter().zip(advances) {
+            let Some(index) = u.style else {
+                metrics.push(Metrics::default());
+                continue;
+            };
+            let style = styles.get(index).ok_or("Invalid CSS style")?;
+            let mut m = Metrics {
+                width: width + u.leading + u.trailing,
+                gap,
+                hyphen,
+                post_break,
+                em: style.font_size * u.text.chars().count() as f64,
+                size: style.font_size,
+                wdth: style.stretch,
+                ..Metrics::default()
+            };
+            m.edges(u, opts.optical_margin, first, last);
+            metrics.push(m);
+        }
+        opts.primary_space = metrics.iter().find(|m| m.gap > 0.).map_or(0., |m| m.gap);
+        let mut lines = solve(&units, &metrics, width, similarity, opts);
+        // The CSS probe measures changes in unbroken word prefixes. At
+        // a chosen hyphen the suffix starts a new shaping context.
+        for line in &mut lines {
+            if line.start > 0 {
+                let delta = metrics[line.start - 1].post_break;
+                if delta != 0. {
+                    metrics[line.start].width += delta;
+                    line.fit(&metrics[line.start..line.end], width, line.break_kind, opts);
+                }
+            }
+        }
+        return Ok(serde_wasm_bindgen::to_value(&Output {
+            lines,
+            splits: vec![],
+            primary_space: opts.primary_space,
+        })?);
+    }
+
+    let (units, splits) = expand(units, &styles);
+    FONT_REGISTRY.with(|registry| {
+        let mut fonts = registry.borrow_mut();
+        if opts.hz_min > 0. {
+            for style in &mut styles {
+                let font = fonts.get(&style.font).ok_or("Unknown layout font handle")?;
+                style.limits = axis_limits(style, font, opts);
+            }
+        }
+        let variable = styles.iter().any(|s| s.limits.is_some());
+        let mut metrics = measure(&units, &styles, &mut fonts, opts, 0.)?;
+        if variable {
+            let narrow = measure(&units, &styles, &mut fonts, opts, -1.)?;
+            let wide = measure(&units, &styles, &mut fonts, opts, 1.)?;
+            for ((m, low), high) in metrics.iter_mut().zip(narrow).zip(wide) {
+                m.compress = (m.width - low.width).max(0.);
+                m.grow = (high.width - m.width).max(0.);
+            }
+        }
+        opts.primary_space = metrics.iter().find(|m| m.gap > 0.).map_or(0., |m| m.gap);
+        let mut lines = solve(&units, &metrics, width, similarity, opts);
+        for line in &mut lines {
+            let fraction = if variable {
+                width_fraction(&metrics[line.start..line.end], line, width, opts)
+            } else {
+                0.
+            };
+            let continuation = line.start > 0
+                && matches!(
+                    units[line.start - 1].opportunity,
+                    Break::Hyphen | Break::SoftHyphen
+                );
+            if fraction != 0. || continuation {
+                // Measure the chosen instance. Interpolating advances misses
+                // nonlinear axes, changed spaces and cross-boundary kerning.
+                let lookahead = (line.end + 1).min(units.len());
+                let mut refit = |line: &mut Line, f| -> Result<(), &'static str> {
+                    let actual =
+                        measure(&units[line.start..lookahead], &styles, &mut fonts, opts, f)?;
+                    line.fit(
+                        &actual[..line.end - line.start],
+                        width,
+                        line.break_kind,
+                        opts,
+                    );
+                    Ok(())
+                };
+                refit(line, fraction)?;
+                if line.overfull && variable && fraction > -1. {
+                    refit(line, if fraction > 0. { 0. } else { -1. })?;
+                }
+            }
+        }
+        Ok(serde_wasm_bindgen::to_value(&Output {
+            lines,
+            splits,
+            primary_space: opts.primary_space,
+        })?)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(value: &str) -> Unit {
+        Unit {
+            text: value.into(),
+            style: Some(0),
+            gap: false,
+            opportunity: Break::None,
+            leading: 0.,
+            trailing: 0.,
+        }
+    }
+
+    #[test]
+    fn east_asian_boundaries_use_inline_context_and_utf16() {
+        let mut style = Style {
+            font: 0,
+            font_size: 20.,
+            font_weight: 400.,
+            stretch: 100.,
+            opsz: 20.,
+            ital: 0.,
+            lang: "ja".into(),
+            liga: true,
+            hyphenate: false,
+            nowrap: false,
+            limits: None,
+        };
+        let input = || vec![text("𠀀文「"), text("日"), text("」本語")];
+        let (parts, cuts) = expand(input(), std::slice::from_ref(&style));
+        assert_eq!(cuts, [(0, 2), (0, 3), (2, 1), (2, 2)]);
+        assert!(parts[0].opportunity == Break::Unicode);
+        assert!(parts[2].opportunity == Break::None && parts[3].opportunity == Break::None);
+        style.nowrap = true;
+        assert!(expand(input(), &[style]).1.is_empty());
+    }
+
+    #[test]
+    fn optical_edges_use_the_glyph_advance_and_respect_box_edges() {
+        let mut unit = text("“Text.");
+        let mut m = Metrics {
+            width: 48.,
+            ..Metrics::default()
+        };
+        m.edges(&unit, 0.5, 10., 4.);
+        assert_eq!((m.start, m.end), (3.25, 1.5));
+        unit.leading = 4.;
+        unit.trailing = 2.;
+        m.edges(&unit, 1., 10., 4.);
+        assert_eq!((m.start, m.end), (0., 0.));
+    }
+
+    #[test]
+    fn tex_integer_badness_and_zero_capacity() {
+        assert_eq!(tex_badness(0., 0.), 0.);
+        assert_eq!(tex_badness(1., 0.), INF_BAD);
+        assert_eq!(tex_badness(50., 100.), 12.);
+        assert_eq!(tex_badness(100., 100.), 100.);
+        assert_eq!(tex_badness(-200., 100.), 800.);
+        assert_eq!(tex_badness(500., 100.), INF_BAD);
+    }
+
+    #[test]
+    fn pull_preserves_natural_width_and_tracking_stays_bounded() {
+        let opts = Options {
+            tracking: 0.02,
+            last_line_min_width: 0.,
+            tex: false,
+            stretch: 0.5,
+            shrink: 0.2,
+            pull: 0.5,
+            optical_margin: 0.,
+            hz_min: 0.,
+            hz_max: 0.,
+            primary_space: 4.,
+        };
+        let spans = [
+            Metrics {
+                width: 20.,
+                gap: 8.,
+                em: 40.,
+                size: 10.,
+                ..Metrics::default()
+            },
+            Metrics {
+                width: 20.,
+                em: 50.,
+                ..Metrics::default()
+            },
+        ];
+        let mut line = Line::default();
+        line.fit(&spans, 60., Break::End, opts);
+        assert_eq!(line.natural_width, 48.);
+        assert_eq!(line.adjustments, [-2., 0.]);
+        assert_eq!(line.adjustment, -2.);
+        line.fit(&spans, 40., Break::Space, opts);
+        assert_eq!(line.tracking, -0.02);
+        assert!(line.overfull);
+        assert!((line.adjustment + 5.2).abs() < 1e-7);
+    }
 
     fn words(widths: &[(f64, f64, Break)], target: f64) -> Vec<Line> {
         let units: Vec<_> = widths
@@ -251,6 +875,8 @@ mod tests {
                 style: Some(0),
                 gap: gap > 0.0,
                 opportunity,
+                leading: 0.,
+                trailing: 0.,
             })
             .collect();
         let metrics: Vec<_> = widths
@@ -261,7 +887,24 @@ mod tests {
                 ..Metrics::default()
             })
             .collect();
-        solve(&units, &metrics, target, 0.0)
+        solve(
+            &units,
+            &metrics,
+            target,
+            0.0,
+            Options {
+                tracking: 0.,
+                last_line_min_width: 0.,
+                tex: false,
+                stretch: 0.5,
+                shrink: SPACE_SHRINK_RATIO,
+                pull: 0.,
+                optical_margin: 0.,
+                hz_min: 0.,
+                hz_max: 0.,
+                primary_space: 0.,
+            },
+        )
     }
 
     #[test]
@@ -278,8 +921,8 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].natural_width, 72.);
         assert_eq!(lines[0].gaps, [4., 8., 0.]);
-        assert_eq!(lines[0].ratio, 0.25);
-        assert_eq!(lines[1].ratio, 0.);
+        assert_eq!(lines[0].adjustments, [1., 2., 0.]);
+        assert_eq!(lines[1].adjustments, [0.]);
     }
 
     #[test]
@@ -293,7 +936,7 @@ mod tests {
             52.,
         );
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].ratio, -SPACE_SHRINK_RATIO);
+        assert!((lines[0].adjustments[0] + lines[0].gaps[0] * SPACE_SHRINK_RATIO).abs() < 1e-7);
         assert!(lines[0].overfull);
         assert_eq!(lines[1].start, 2);
     }

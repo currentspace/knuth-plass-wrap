@@ -50,6 +50,7 @@ export function useJustifParagraph({
     if (!element) return;
 
     element.innerHTML = html;
+    const sourceLink = element.querySelector("a");
     writeStatus(statusRef.current, "enhancing");
     let cancelled = false;
     let cancelAnalysis: () => void = () => {
@@ -61,7 +62,7 @@ export function useJustifParagraph({
       cancelAnalysis();
       cancelAnalysis = scheduleAnalysis(element, width, elapsedMs, (metrics) => {
         dispatch({ engine: "justif", metrics, signature });
-      });
+      }, sourceLink);
     };
 
     const sharedOptions: JustifyOptions = {

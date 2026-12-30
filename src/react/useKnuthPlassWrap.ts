@@ -45,6 +45,8 @@ export interface UseKnuthPlassWrapOptions {
   opsz?: number;
   /** Enable automatic hyphenation. Default: `false`. */
   hyphenate?: boolean;
+  /** TeX line scoring or web defaults. */
+  profile?: "web" | "tex";
   /** Language tag for shaping and hyphenation (e.g. `"en-US"`, `"de"`).
    *  Regional tags fall back to their primary language dictionary. Default: `"en"`. */
   lang?: string;
@@ -52,7 +54,7 @@ export interface UseKnuthPlassWrapOptions {
   dir?: "auto" | "ltr" | "rtl";
   /** CSS writing-mode metadata. KP optimization is horizontal-width based. */
   writingMode?: "horizontal-tb" | "vertical-rl" | "vertical-lr";
-  /** Apply similarity demerits for adjacent line tightness. Default: `true`. */
+  /** Apply similarity demerits for adjacent line tightness. Defaults to true in the web profile. */
   similarity?: boolean;
   /** Hz-program justification using the font's `wdth` axis. */
   hz?: { min: number; max: number };
@@ -90,11 +92,12 @@ export function useKnuthPlassWrap(
     fontWeight = 400,
     liga = true,
     opsz,
+    profile = "web",
     hyphenate = false,
     lang = "en",
     dir = "auto",
     writingMode = "horizontal-tb",
-    similarity = true,
+    similarity = profile !== "tex",
     hz,
   } = options;
 
@@ -116,6 +119,7 @@ export function useKnuthPlassWrap(
       fontWeight,
       liga,
       opsz: effectiveOpsz,
+      profile,
       hyphenate,
       lang,
       dir,
@@ -132,6 +136,7 @@ export function useKnuthPlassWrap(
     fontWeight,
     liga,
     effectiveOpsz,
+    profile,
     hyphenate,
     lang,
     dir,

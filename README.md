@@ -1,13 +1,15 @@
 # knuth-plass-wrap
 
-TeX-quality Knuth-Plass line breaking for the web, powered by HarfBuzz WASM.
+Knuth–Plass line breaking for the web, with a TeX profile tested against LuaLaTeX.
 
-Chooses line breaks across a whole paragraph using the algorithm behind TeX. Word measurement uses a [local fork of HarfRust](crates/harfrust-lite) compiled to WebAssembly. The default build targets horizontal text and omits specialized script shapers. Test your fonts and scripts in the browsers you support.
+Chooses line breaks across a whole paragraph using the algorithm behind TeX. Measure CSS font stacks in the browser or use a [local fork of HarfRust](crates/harfrust-lite) compiled to WebAssembly for supplied files. The default build targets horizontal text and omits specialized script shapers. Test your fonts and scripts in the browsers you support.
 
 ## Features
 
+- **TeX profile** — opt into TeX badness, fitness classes, demerits and space shrink on plain or styled text
 - **Optimal line breaking** — Knuth-Plass dynamic programming minimises total paragraph demerits
-- **Font measurement** — shapes glyphs in WASM using your font bytes
+- **Font measurement** — browser-selected fonts and fallback glyphs, or registered font bytes in WASM
+- **Optical margins** — optional hanging punctuation in rich HTML, React and styled runs
 - **Unicode-aware breaks** — ICU4X/UAX #14 line break opportunities for multilingual text
 - **Hyphenation** — automatic hyphenation (17 languages) via language-specific tries
 - **Hz justification** — micro-adjusts the font's `wdth` axis per-line for tighter composition
@@ -33,8 +35,7 @@ pnpm add knuth-plass-wrap
 ### Enhance an existing paragraph
 
 Keep the original text in the page so it remains readable while the font
-and WASM load. This API is available in the local build. Install a tarball
-from `pnpm build:package` followed by `npm pack` to try it before release.
+and WASM load. The browser enhancement APIs are available from version 2.1.0.
 
 ```html
 <p id="intro" lang="en-US" style="font: 18px/1.55 serif; max-width: 36em; overflow-wrap: anywhere">
@@ -76,6 +77,21 @@ the source text and removes generated hyphens. See the
 Use `enhanceRichParagraph` on a paragraph you already own. The HTML remains
 readable while the font and WASM load. A link that wraps onto three lines
 still has one DOM node, focus target and set of event listeners.
+Calling `enhanceRichParagraph(element)` without font options uses the
+existing CSS stack, including per-glyph fallback. This also works for
+paragraphs containing just text.
+
+```js
+import { enhanceRichParagraph } from "knuth-plass-wrap";
+
+const story = enhanceRichParagraph(document.querySelector("#story"), {
+  opticalMargin: true,
+});
+await story.ready;
+```
+
+For exact file selection and width-axis control, supply the fonts instead.
+Here the body can expand and contract while the code stays fixed.
 
 ```html
 <p id="story" lang="en" style="font: 18px/1.55 Article, serif">
@@ -88,8 +104,14 @@ still has one DOM node, focus target and set of event listeners.
 import { enhanceRichParagraph } from "knuth-plass-wrap";
 
 const paragraph = enhanceRichParagraph(document.querySelector("#story"), {
-  font: "/fonts/SourceSans3[wght].ttf",
+  font: "/fonts/RobotoFlex-VariableFont.ttf",
+  hz: { min: 96, max: 104 },
+  opticalMargin: 0.8,
   fonts: [{ family: "Mono", source: "/fonts/DMMono-Regular.ttf" }],
+  hyphenate: true,
+  tracking: 0.015,
+  spacing: { pull: 0.7 },
+  lastLineMinWidth: 0.33,
 });
 
 await paragraph.ready;
@@ -103,9 +125,17 @@ weights. The browser can synthesize emphasis when a separate italic face
 is unavailable. For exact face selection, provide `fonts` entries with
 `family`, `source`, and optional `weight`, `style` and `stretch`. A weight or
 stretch can be a number or an inclusive pair such as `[200, 900]`. Style
-defaults to `normal`. The first match for the first computed family wins
-over the shorthand. Each source accepts a URL or `ArrayBuffer` containing
+defaults to `normal`. Families are tried in CSS order. A matching entry takes
+precedence over the shorthand for the primary family. Unregistered or
+unavailable families can fall through to the next registered face. Each source accepts a URL or `ArrayBuffer` containing
 TTF, OTF or WOFF2. Only faces used in the paragraph load.
+
+Use `measurement: "browser"` to select CSS measurements explicitly, even
+when a shared options object supplies font files. This mode preserves CSS
+features and variations and leaves font width under CSS control. Use
+`measurement: "font"` to require a registered face. This is the default
+when supplying files. A registered face with missing glyphs triggers native
+wrapping for the paragraph.
 
 The controller exposes `status`, `reason`, and the current `layout` when
 enhanced. It follows content-box width changes. A source edit stops the
@@ -138,12 +168,43 @@ inline tree. No Suspense boundary is required. Omit `lineWidth` for fluid
 layout. Inspect `data-kp-status` (`loading`, `enhanced`, `native`),
 `data-kp-reason` and `data-kp-message` on the paragraph for diagnostics.
 
-Both rich adapters support horizontal LTR inline prose with normal HTML
+Both rich adapters support horizontal inline prose with normal HTML
 whitespace, explicit nowrap scopes, `<br>`, `<wbr>` and soft hyphens.
-Unsupported content, missing glyphs and browser layout mismatches fall back
-to native wrapping for the whole paragraph. Automatic dictionary hyphenation
-and per-line width-axis adjustment are available on the plain-text path.
+They can hyphenate inside links and account for sliced padding and borders.
+Chinese, Japanese and Korean can break at Unicode line boundaries across
+inline elements. For single-direction Arabic and Hebrew, use browser
+measurement with `dir="rtl"` and the appropriate `lang`. Mixed-direction
+text, unsupported content and geometry mismatches use native wrapping.
+Try the [typography lab](https://knuth-plass-wrap.current.space/#typography).
 See the [support boundaries and verification rules](docs/BROWSER_RENDERING.md#rich-paragraphs).
+
+### Choosing the layout settings
+
+Pass `profile: "tex"` to `layoutParagraph`, `layoutParagraphWithFont`,
+`layoutRuns` or either HTML adapter. In React use `profile="tex"` on
+`KnuthPlassWrap` or `KnuthPlassParagraph`. The hook takes the same option.
+This selects integer TeX badness and fitness thresholds, classic demerits,
+one-third shrink and no extra last-word or similarity penalty. It keeps
+automatic hyphenation opt-in. The default `"web"` profile uses a 20% shrink
+limit and discourages isolated final words.
+
+These additional options work with `layoutRuns`, `enhanceRichParagraph`
+and `KnuthPlassParagraph`. They can change breaks from the reference profile.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `hyphenate` | `false` | Use each run’s language. HTML adapters load available dictionaries. Headless callers preload them. |
+| `spacing.stretch` | `0.5` | Positive stretch scale for scoring spaces. Loose lines may exceed it. |
+| `spacing.shrink` | `0.2` web, `1/3` TeX | Maximum compression fraction from 0 to 1. |
+| `spacing.pull` | `0` | Move wider gaps toward the first interword space by this fraction from 0 to 1 before fitting. |
+| `opticalMargin` | `false` | Hang selected punctuation beyond the logical edges. Set `true` for full strength or a fraction from 0 to 1. |
+| `hz` | off | Absolute `{ min, max }` coordinates around the run’s width, usually 100. Only registered fonts with a `wdth` axis vary. |
+| `tracking` | `0` | Maximum absolute letter-spacing adjustment in em, up to `0.05`. |
+| `lastLineMinWidth` | `0` | Soft target for final-line fill from 0 to 1. |
+
+To reproduce the reference, leave the additional fitting controls at their
+defaults. See [TeX reference and web comparisons](docs/BROWSER_RENDERING.md#tex-reference)
+for the exact parameters, measurements and browser limitations.
 
 ### Styled runs without a DOM
 
@@ -160,7 +221,7 @@ try {
     { id: "link", text: "original paper", font, fontSize: 18, fontWeight: 700 },
     { id: "line", break: "hard" },
     { id: "note", text: "Part two", font, fontSize: 15, nowrap: true },
-  ], { lineWidth: 320 });
+  ], { lineWidth: 320, profile: "tex" });
   console.log(result.lines, result.fragments, result.breaks);
 } finally {
   unregisterLayoutFont(font);
@@ -172,7 +233,13 @@ and `"wbr"`. Each line indexes a half-open range of fragments. Each fragment
 has a run ID, UTF-16 start and exclusive end in the original run, a line
 index, font stretch, natural trailing gap width and a signed pixel adjustment.
 Each chosen break records its source position, kind and whether to draw a
-hyphen. Check `missingGlyphs` and `overfull` on every line before painting.
+hyphen. `naturalWidth` includes any chosen mark and fixed inline edges.
+Use `fontStretch` for the selected `wdth` coordinate and `tracking` in em.
+Apply `gapAdjustment` to each retained space and `interCharacterSpacing`
+after each eligible East Asian fragment, both in CSS px. A `"unicode"`
+break draws no hyphen. `minGapWidth` is the compression floor.
+The fitted measure is `naturalWidth + adjustment - opticalStart - opticalEnd`.
+Check `missingGlyphs` and `overfull` on every line before painting.
 
 ### Plain text in React
 
@@ -269,6 +336,7 @@ Lay out a paragraph. The entire pipeline — measurement, tokenisation, hyphenat
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `text` | `string` | required | Paragraph text |
+| `profile` | `"web"` or `"tex"` | `"web"` | Line scoring and space shrink defaults |
 | `fontSize` | `number` | required | Font size in CSS px |
 | `lineWidth` | `number` | required | Target line width in CSS px |
 | `fontWeight` | `number` | `400` | Font weight (variable font axis) |
@@ -315,6 +383,7 @@ Must be wrapped in a `<Suspense>` boundary.
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
 | `text` | `string` | required | Paragraph text |
+| `profile` | `"web"` or `"tex"` | `"web"` | Line scoring and space shrink defaults |
 | `fontSize` | `number` | required | Font size in CSS px |
 | `lineWidth` | `number` | container width | Target line width in CSS px |
 | `fontData` | `ArrayBuffer` | — | Raw TTF/OTF font binary |
@@ -345,6 +414,7 @@ Headless hook for custom rendering. Same WASM engine, you control the DOM.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `text` | `string` | required | Paragraph text |
+| `profile` | `"web"` or `"tex"` | `"web"` | Line scoring and space shrink defaults |
 | `fontData` | `ArrayBuffer \| null` | required | Font binary (null while loading) |
 | `fontSize` | `number` | required | Font size in CSS px |
 | `lineWidth` | `number` | required | Target line width in CSS px |
@@ -460,10 +530,14 @@ pnpm install --frozen-lockfile
 pnpm build:wasm    # Build WASM (requires Rust + wasm-pack)
 pnpm dev           # Start Vite dev server
 pnpm build         # Build the comparison/demo site
+pnpm compare:justif # Compare rich HTML over 15 widths in three browsers after building the demo
 pnpm exec playwright install chromium firefox webkit
 KP_TEST_PREVIEW=1 pnpm test:e2e:pw  # Check the built site and its WASM assets
 pnpm build:package # Build library (WASM + ESM + CJS + types)
 pnpm test:package  # Exercise built ESM and CommonJS exports
+pnpm test:tex      # Check the package against recorded LuaLaTeX output
+pnpm test:tex --sweep # Compare intermediate widths with a local LuaLaTeX installation
+pnpm reference:tex --check # Regenerate reference data in memory and check it against the repository
 pnpm test:consumer # Bundle a React app and verify rendered lines in Chromium
 pnpm test:rich     # Hydrate and reflow semantic HTML in all three browser engines
 pnpm test:metrics  # Check advances and source ranges across all fixture fonts

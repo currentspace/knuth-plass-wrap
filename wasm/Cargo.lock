@@ -233,6 +233,7 @@ dependencies = [
  "harfrust-lite",
  "hypher-dynamic",
  "icu_segmenter",
+ "read-fonts",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",

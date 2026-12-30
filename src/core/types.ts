@@ -41,6 +41,8 @@ export interface HzLine extends Line {
 
 /** Options for {@link layoutParagraph}. */
 export interface LayoutOptions {
+  /** Opt into TeX line scoring and one-third space shrink. Default: "web". */
+  profile?: "web" | "tex";
   /** The paragraph text to lay out. */
   text: string;
   /** Font size in CSS pixels. */
@@ -71,7 +73,7 @@ export interface LayoutOptions {
   writingMode?: "horizontal-tb" | "vertical-rl" | "vertical-lr";
   /**
    * Similarity demerits penalise adjacent lines with very different
-   * tightness. Set to 0 to disable. Default: `2000`.
+   * tightness. Defaults to 2000 for the web profile and 0 for TeX.
    */
   similarityDemerits?: number;
   /**

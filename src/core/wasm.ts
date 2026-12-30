@@ -1,4 +1,4 @@
-import type { RichLine } from "./runs.js";
+import type { RichLine, Unit } from "./runs.js";
 import type { BinaryData, Line, HzLine, InitInput, LayoutOptions } from "./types.js";
 import { SIMILAR_DEM } from "./constants.js";
 import { _setHyphenationBindings } from "./hyphenation.js";
@@ -19,6 +19,7 @@ type RawLayoutFn = (
   font_weight: number,
   opsz: number,
   ital: number,
+  tex: boolean,
 ) => Line[] | HzLine[];
 
 type RawMeasureFn = (
@@ -50,10 +51,22 @@ type RawLayoutWithFontFn = (
   font_weight: number,
   opsz: number,
   ital: number,
+  tex: boolean,
 ) => Line[] | HzLine[];
 
-type RunSolver = (units: unknown[], styles: unknown[], width: number, similarity: number) =>
-  (Omit<RichLine, "breakKind"> & { gaps: number[]; ratio: number })[];
+type RunSolver = (units: unknown[], styles: unknown[], width: number, similarity: number,
+  options: { tracking: number; lastLineMinWidth: number; tex: boolean; stretch: number; shrink: number; pull: number;
+    opticalMargin: number; hzMin: number; hzMax: number }, measured?: number[][]) => {
+    lines: (RichLine & { gaps: number[]; adjustments: number[]; widths: number[]; interCharacter: number[] })[];
+    primarySpace: number;
+    splits: [number, number][];
+  };
+type PrepareRuns = (units: Unit[], styles: unknown[]) => [Unit[], [number, number][]];
+let _prepareRuns: PrepareRuns | undefined;
+export const prepareRuns: PrepareRuns = (...args) => {
+  if (!_prepareRuns) throw new Error("Call await init() before layoutRuns()");
+  return _prepareRuns(...args);
+};
 let _solveRuns: RunSolver | undefined;
 export const solveRuns: RunSolver = (...args) => {
   if (!_solveRuns) throw new Error("Call await init() before layoutRuns()");
@@ -114,6 +127,7 @@ export async function init(input?: InitInput): Promise<void> {
       await mod.default();
     }
 
+    _prepareRuns = mod.prepare_runs as PrepareRuns;
     _solveRuns = mod.layout_runs as RunSolver;
     _layoutFn = mod.layout_paragraph as RawLayoutFn;
     _measureFn = mod.measure_word_width;
@@ -174,7 +188,7 @@ export function layoutParagraph(
   }
 
   const data = toUint8Array(fontData);
-  const simDem = options.similarityDemerits ?? SIMILAR_DEM;
+  const simDem = options.similarityDemerits ?? (options.profile === "tex" ? 0 : SIMILAR_DEM);
   const hyphenate = options.hyphenate ?? false;
   const lang = options.lang ?? "en";
   const dir = options.dir ?? "auto";
@@ -202,6 +216,7 @@ export function layoutParagraph(
     fontWeight,
     opsz,
     ital,
+    options.profile === "tex",
   );
 }
 
@@ -242,7 +257,7 @@ export function layoutParagraphWithFont(
     );
   }
 
-  const simDem = options.similarityDemerits ?? SIMILAR_DEM;
+  const simDem = options.similarityDemerits ?? (options.profile === "tex" ? 0 : SIMILAR_DEM);
   const hyphenate = options.hyphenate ?? false;
   const lang = options.lang ?? "en";
   const dir = options.dir ?? "auto";
@@ -270,6 +285,7 @@ export function layoutParagraphWithFont(
     fontWeight,
     opsz,
     ital,
+    options.profile === "tex",
   );
 }
 

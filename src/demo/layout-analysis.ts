@@ -4,7 +4,11 @@ export interface LayoutMetrics {
   lastLineFill: number | null;
   overhang: number;
   hyphens: number;
-  semanticNodes: number;
+  widestGap: number | null;
+  linkLines: number;
+  originalLink: boolean | null;
+  /** Visible source characters per line, excluding whitespace and generated hyphens. */
+  lineText: string[];
   microLines: number;
   elapsedMs: number | null;
 }
@@ -15,12 +19,16 @@ export const EMPTY_METRICS: LayoutMetrics = {
   lastLineFill: null,
   overhang: 0,
   hyphens: 0,
-  semanticNodes: 0,
+  widestGap: null,
+  linkLines: 0,
+  originalLink: null,
+  lineText: [],
   microLines: 0,
   elapsedMs: null,
 };
 
 interface TokenRect {
+  text: string;
   left: number;
   right: number;
   top: number;
@@ -44,20 +52,39 @@ function tokenRects(root: HTMLElement): TokenRect[] {
       const start = match.index;
       range.setStart(node, start);
       range.setEnd(node, start + match[0].length);
-      for (const rect of Array.from(range.getClientRects())) {
-        if (rect.width > 0.1 && rect.height > 0.1) {
-          result.push({
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
-        }
+      const generated = node.parentElement?.dataset.hyphenated === "true" &&
+        start + match[0].length === text.length && match[0].endsWith("-");
+      const source = generated ? match[0].slice(0, -1) : match[0];
+      const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0.1 && r.height > 0.1);
+      for (const [i, rect] of rects.entries()) {
+        // Font or bidi boundaries may produce multiple boxes for a single
+        // token. Only assign its source characters once.
+        result.push({
+          text: i === 0 ? source.replace(/[\u00ad\u200b\u2060]/gu, "") : "",
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+        });
       }
     }
     node = walker.nextNode();
   }
 
+  // Include the generated mark at the end of the local fragment, too.
+  for (const part of root.querySelectorAll("[data-kp-auto]")) {
+    const range = document.createRange();
+    range.selectNodeContents(part);
+    const { right, top, bottom } = part.getBoundingClientRect();
+    const left = range.getBoundingClientRect().right;
+    if (right > left) result.push({ text: "", left, right, top, bottom });
+  }
+  // Justif paints discretionary hyphens using an empty span with ::after.
+  // Include its geometry in the line extent, without adding to source length.
+  for (const mark of root.querySelectorAll(".justif-hyphen")) {
+    const { left, right, top, bottom } = mark.getBoundingClientRect();
+    if (right > left) result.push({ text: "", left, right, top, bottom });
+  }
   return result;
 }
 
@@ -87,6 +114,7 @@ function groupVisualLines(rects: TokenRect[]): VisualLine[] {
       const previous =
         merged.length > 0 ? merged[merged.length - 1] : undefined;
       if (previous && token.left - previous.right <= 0.5) {
+        previous.text += token.text;
         previous.right = Math.max(previous.right, token.right);
         previous.top = Math.min(previous.top, token.top);
         previous.bottom = Math.max(previous.bottom, token.bottom);
@@ -106,16 +134,17 @@ function countAdjustedLines(
   const adjustedCenters: number[] = [];
 
   for (const element of Array.from(
-    root.querySelectorAll<HTMLElement>("[data-microtype='true'], .justif-seg"),
+    root.querySelectorAll<HTMLElement>("[data-microtype='true'], [data-kp-line-index], .justif-seg"),
   )) {
     let adjusted = element.dataset.microtype === "true";
-    if (element.classList.contains("justif-seg")) {
+    if (element.classList.contains("justif-seg") || element.hasAttribute("data-kp-line-index")) {
       const letterSpacing = Math.abs(
         parseFloat(element.style.letterSpacing) || 0,
       );
       const stretch = element.style.getPropertyValue("font-stretch");
       adjusted =
         letterSpacing > 0.001 ||
+        element.style.fontVariationSettings.includes('"wdth"') ||
         (stretch !== "" && stretch !== "100%");
     }
     if (!adjusted) continue;
@@ -145,6 +174,7 @@ export function analyzeLayout(
   root: HTMLElement,
   targetWidth: number,
   elapsedMs: number | null,
+  sourceLink: HTMLAnchorElement | null,
 ): LayoutMetrics {
   const rects = tokenRects(root);
   const lines = groupVisualLines(rects);
@@ -185,14 +215,24 @@ export function analyzeLayout(
   const gapSpread =
     gaps.length > 1 ? Math.max(...gaps) - Math.min(...gaps) : null;
 
+  const link = root.querySelector("a");
+  const linkRows = new Set<number>();
+  if (link) {
+    for (const rect of link.getClientRects()) {
+      if (rect.width > 0) linkRows.add(Math.round(rect.top));
+    }
+  }
   return {
     lines: lines.length,
     gapSpread,
     lastLineFill,
     overhang,
     hyphens:
-      root.querySelectorAll(".justif-hyphen, [data-hyphenated='true']").length,
-    semanticNodes: root.querySelectorAll("a, em, strong, code").length,
+      root.querySelectorAll(".justif-hyphen, [data-kp-auto], [data-hyphenated='true']").length,
+    widestGap: gaps.length ? Math.max(...gaps) : null,
+    originalLink: link && sourceLink ? link === sourceLink : null,
+    linkLines: linkRows.size,
+    lineText: lines.map((line) => line.tokens.map((token) => token.text).join("")),
     microLines: countAdjustedLines(root, lines),
     elapsedMs,
   };
@@ -203,9 +243,10 @@ export function scheduleAnalysis(
   width: number,
   elapsedMs: number | null,
   onMetrics: (metrics: LayoutMetrics) => void,
+  sourceLink: HTMLAnchorElement | null,
 ): () => void {
   const frame = requestAnimationFrame(() => {
-    onMetrics(analyzeLayout(root, width, elapsedMs));
+    onMetrics(analyzeLayout(root, width, elapsedMs, sourceLink));
   });
   return () => cancelAnimationFrame(frame);
 }
@@ -220,7 +261,10 @@ export function metricEqual(
     first.lastLineFill === second.lastLineFill &&
     first.overhang === second.overhang &&
     first.hyphens === second.hyphens &&
-    first.semanticNodes === second.semanticNodes &&
+    first.widestGap === second.widestGap &&
+    first.originalLink === second.originalLink &&
+    first.linkLines === second.linkLines &&
+    first.lineText.every((text, i) => text === second.lineText[i]) &&
     first.microLines === second.microLines &&
     first.elapsedMs === second.elapsedMs
   );

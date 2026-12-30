@@ -14,11 +14,11 @@ export function kp_break_pass(types: Uint8Array | number[], w: Float64Array | nu
  * Unified pipeline: text + font bytes in, Line[] out.
  * One WASM call replaces measure -> tokenise -> break -> build.
  */
-export function layout_paragraph(font_data: Uint8Array | number[], font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number): any;
+export function layout_paragraph(font_data: Uint8Array | number[], font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number, tex: boolean): any;
 
-export function layout_paragraph_for_font(font_handle: number, font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number): any;
+export function layout_paragraph_for_font(font_handle: number, font_size_px: number, text: string, line_width: number, sim_dem: number, hyphenate: boolean, lang: string, dir: string, writing_mode: string, hz_min: number, hz_max: number, liga: boolean, font_weight: number, opsz: number, ital: number, tex: boolean): any;
 
-export function layout_runs(units: any, styles: any, width: number, similarity: number): any;
+export function layout_runs(units: any, styles: any, width: number, similarity: number, options: any, measured: any): any;
 
 /**
  * Load hyphenation trie data for a language. Must be called before
@@ -34,6 +34,8 @@ export function load_hyphenation_data(lang: string, data: Uint8Array | number[])
  */
 export function measure_word_width(font_data: Uint8Array | number[], font_size_px: number, text: string, liga: boolean, font_weight: number, opsz: number, ital: number, wdth: number): number;
 
+export function prepare_runs(units: any, styles: any): any;
+
 export function register_layout_font(font_data: Uint8Array | number[]): number;
 
 export function unregister_layout_font(handle: number): boolean;
@@ -47,11 +49,12 @@ export interface InitOutput {
     readonly has_hyphenation_data: (a: number, b: number) => number;
     readonly init_panic_hook: () => void;
     readonly kp_break_pass: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number];
-    readonly layout_paragraph: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => any;
-    readonly layout_paragraph_for_font: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => any;
-    readonly layout_runs: (a: any, b: any, c: number, d: number) => [number, number, number];
+    readonly layout_paragraph: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number) => any;
+    readonly layout_paragraph_for_font: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => any;
+    readonly layout_runs: (a: any, b: any, c: number, d: number, e: any, f: any) => [number, number, number];
     readonly load_hyphenation_data: (a: number, b: number, c: number, d: number) => void;
     readonly measure_word_width: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => number;
+    readonly prepare_runs: (a: any, b: any) => [number, number, number];
     readonly register_layout_font: (a: number, b: number) => number;
     readonly unregister_layout_font: (a: number) => number;
     readonly wasm_build_id: () => [number, number];

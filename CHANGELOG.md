@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 
-- Add `layoutRuns` for styled text with multiple registered fonts, UTF-16 ranges and per-gap spacing.
-- Add `enhanceRichParagraph` and React 19 `KnuthPlassParagraph` with stable inline elements, hydration, layout verification and native fallback.
-- Keep source text or the supplied fallback visible when plain React layout cannot load a font, WASM or dictionary.
-- Add a live rich HTML example and test reflow, focus, selection and copying in Chromium, Firefox and WebKit.
+- Enhance existing text with `enhanceParagraph` and rich HTML with `enhanceRichParagraph`. Links, focus, selection and event listeners survive reflow.
+- Render semantic rich text with React 19 `KnuthPlassParagraph`, including server rendering, hydration and native fallback.
+- Use `layoutRuns` for styled text with multiple fonts, UTF-16 source ranges, chosen breaks and per-fragment adjustments.
+- Choose the optional TeX profile for plain text and styled runs. The reference suite compares line breaks and natural advances with LuaLaTeX.
+- Measure browser font stacks directly or register fonts for repeatable shaping and variable-width fitting. Enable optical margins, bounded tracking and a final-line target independently.
+- Support language-aware hyphenation, inline padding and borders, Unicode breaks for Chinese, Japanese and Korean, and browser-shaped single-direction Arabic and Hebrew.
+- Explore the [LuaLaTeX reference](https://knuth-plass-wrap.current.space/#tex), [Justif comparison](https://knuth-plass-wrap.current.space/?case=inline#live-lab) and [typography lab](https://knuth-plass-wrap.current.space/#typography).
+
+The web profile remains the default. TypeScript users constructing their own `Line` objects should supply the new width, source range, break and diagnostic fields. See the [browser rendering guide](https://github.com/currentspace/knuth-plass-wrap/blob/v2.1.0/docs/BROWSER_RENDERING.md).
 
 ## 2.0.0
 

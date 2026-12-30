@@ -87,7 +87,7 @@ export const COMPARISON_CASES: ComparisonCase[] = [
     label: "Narrow-measure pressure",
     shortLabel: "Narrow",
     description:
-      "A source-grounded stress case where the local engine and greedy wrapping choose visibly different endings.",
+      "A short column leaves fewer places to break a line. Compare how far each engine stretches the spaces.",
     text:
       "Typography is the art and technique of arranging type to make written language legible, readable, and appealing when displayed. The arrangement of type involves selecting typefaces, point sizes, line lengths, line spacing, and letter spacing, and adjusting the space between pairs of letters.",
     recommendedFont: "literata",
@@ -126,7 +126,7 @@ export const COMPARISON_CASES: ComparisonCase[] = [
     label: "Inline semantics",
     shortLabel: "Rich HTML",
     description:
-      "Both panes receive the same emphasis, link, bold text and unbreakable code. The local renderer keeps the original elements as the measure changes.",
+      "Both panes wrap one link across several lines alongside emphasis, bold text and unbreakable code. Compare the rendered link with the original DOM element.",
     text:
       "A production article may combine emphasis, a link to the original source with a description long enough to cross several lines, strong warnings, and an unbreakable white-space token inside one paragraph. Line breaking is only useful if those semantics, selection behavior, and accessible relationships survive the layout pass.",
     html:
@@ -152,38 +152,58 @@ export const COMPARISON_CASES: ComparisonCase[] = [
 
 export const COMPARISON_ROWS = [
   {
-    criterion: "Primary input",
-    local: "Text, styled runs or inline HTML with supplied font files",
-    justif: "Existing HTML + its computed browser styles",
+    criterion: "Website setup",
+    local: "Enhance an HTML paragraph or render JSX with KnuthPlassParagraph. Font files are optional.",
+    justif: "Call justify() on existing elements or use the automatic script to scan justified prose.",
   },
   {
-    criterion: "Measurement",
-    local: "Harfrust shaping inside Rust/WASM",
-    justif: "Canvas measurement, DOM probes, then correction passes",
+    criterion: "Font measurement",
+    local: "Measure CSS font stacks with browser probes or shape registered files in WASM with Harfrust.",
+    justif: "Canvas and DOM probes measure the fonts selected by the browser. Font file access is optional.",
   },
   {
-    criterion: "Output",
-    local: "Line records, responsive React or enhanced HTML with the original links",
-    justif: "One cloned semantic tree that flows across lines",
+    criterion: "Links and handlers",
+    local: "The original elements stay mounted. Existing refs and direct listeners survive line changes.",
+    justif: "One cloned tree flows across lines. Put shared handlers on the paragraph or an ancestor.",
   },
   {
-    criterion: "Break model",
-    local: "UAX #14 units → boxes, glue, penalties → active-node DP",
-    justif: "Styled DOM runs → boxes, glue, penalties → multi-pass DP",
+    criterion: "React and SSR",
+    local: "React 19 renders the inline tree on the server. Hydration keeps the same elements while styles change.",
+    justif: "The package can be imported on the server. Run the DOM enhancer in the browser on a subtree it can manage.",
   },
   {
-    criterion: "Microtype",
-    local: "Word spacing and optional per-line width adjustment for plain text",
-    justif: "Word spacing, wdth expansion, tracking, protrusion, hanging punctuation, last-line fit",
+    criterion: "Headless layout",
+    local: "layoutRuns returns UTF-16 source ranges, chosen breaks and gap adjustments. Node can load the same WASM.",
+    justif: "justif/core exposes item construction, line breaking and line layout. The caller supplies measurements.",
   },
   {
-    criterion: "Failure posture",
-    local: "Native text when font coverage or line fit fails in the browser adapters",
-    justif: "Unsupported paragraphs stay on native browser layout",
+    criterion: "Hyphenation",
+    local: "17 dictionaries for plain and rich text, per-run opt-outs, soft hyphens, <wbr> and <br>.",
+    justif: "Rich text can use bundled patterns or a custom hyphenator. CSS can exclude individual spans.",
   },
   {
-    criterion: "Best fit",
-    local: "Headless layout, canvas/SVG, controlled font pipelines",
-    justif: "Editorial HTML that must retain normal browser semantics",
+    criterion: "Inline styling",
+    local: "Registered faces, emphasis, nowrap and sliced inline padding and borders. Margins use native wrapping.",
+    justif: "Measures inline padding, sliced borders and font features. Horizontal margins can trigger native wrapping.",
+  },
+  {
+    criterion: "Fitting a line",
+    local: "TeX or web scoring, word spacing, tracking, optical margins, width-axis fitting and a final-line target.",
+    justif: "Uses spacing, tracking, variable width, optical margins and a configurable last-line target.",
+  },
+  {
+    criterion: "Scripts",
+    local: "Rich text includes CJK break rules and browser-measured single-direction Arabic and Hebrew.",
+    justif: "Supports CJK line rules and paragraphs entirely in RTL Arabic or Hebrew.",
+  },
+  {
+    criterion: "When layout changes",
+    local: "Watches width and font loads. Call refresh() for style changes and reattach after editing source HTML.",
+    justif: "Watches width and font loads. Call rescan() for CSS changes and recreate the controller after editing.",
+  },
+  {
+    criterion: "Geometry checks",
+    local: "The rich adapter checks line membership and width within 1 CSS px. Mismatches restore native wrapping.",
+    justif: "The DOM writer checks rendered geometry and can correct spacing. Unsupported paragraphs keep native layout.",
   },
 ] as const;

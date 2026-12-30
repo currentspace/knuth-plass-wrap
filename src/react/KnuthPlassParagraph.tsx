@@ -67,11 +67,11 @@ function createStore(options: KnuthPlassParagraphProps) {
 
 /** An SSR-safe semantic paragraph. The complete content is visible from first paint. */
 export function KnuthPlassParagraph({
-  font, fonts, lang, dir, lineWidth, similarityDemerits, style, className, children, ...props
+  font, fonts, lang, dir, lineWidth, profile, measurement, hz, opticalMargin, spacing, hyphenate, tracking, lastLineMinWidth, similarityDemerits, style, className, children, ...props
 }: KnuthPlassParagraphProps): ReactNode {
   const store = useMemo(
-    () => createStore({ font, fonts, lang, dir, similarityDemerits, children, style, className }),
-    [font, fonts, lang, dir, similarityDemerits, children, style, className],
+    () => createStore({ font, fonts, lang, dir, profile, measurement, hz, opticalMargin, spacing, hyphenate, tracking, lastLineMinWidth, similarityDemerits, children, style, className }),
+    [font, fonts, lang, dir, profile, measurement, hz, opticalMargin, spacing, hyphenate, tracking, lastLineMinWidth, similarityDemerits, children, style, className],
   );
   const native = !store.source.supported || !!props.dangerouslySetInnerHTML || !!props.contentEditable;
   const state = useSyncExternalStore(store.subscribe, store.snapshot, () => loading);

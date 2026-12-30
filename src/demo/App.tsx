@@ -1,5 +1,9 @@
+import { TypographyLab } from "./TypographyLab";
+import { TeXReference } from "./TeXReference";
+import { BreakMap } from "./BreakMap";
 import { KnuthPlassParagraph } from "../react/KnuthPlassParagraph";
 import { keyedLines } from "../lib/keyed-lines";
+import { version as packageVersion } from "../../package.json";
 import { version as justifVersion } from "justif/package.json";
 import {
   Suspense,
@@ -40,7 +44,7 @@ import "./comparison.css";
 const LOCAL_REPO = "https://github.com/currentspace/knuth-plass-wrap";
 const JUSTIF_REPO = "https://github.com/lyallcooper/justif";
 const JUSTIF_RELEASE = `https://www.npmjs.com/package/justif/v/${justifVersion}`;
-const HN_THREAD = "https://news.ycombinator.com/item?id=48946738";
+const JUSTIF_DOCS = JUSTIF_REPO + "#interactive-inline-content";
 const EN_HYPHENATION_URL = new URL(
   "../../crates/hypher-dynamic/tries/en.bin",
   import.meta.url,
@@ -266,6 +270,7 @@ function LocalOutput({
   );
 }
 
+const productSpacing = { pull: 0.7, shrink: 1 / 3 };
 const inlineFonts = [{ family: "Lab DM Mono", source: "/fonts/DMMono-Regular.ttf" }];
 const inlineContent = (
   <>
@@ -279,8 +284,11 @@ const inlineContent = (
 );
 
 function RichOutput({
-  font, width, fontSize, profile, signature, dispatch,
+  font, width, fontSize, profile, signature, dispatch, insets, hyphenate, content,
 }: {
+  content: ReactNode;
+  insets: boolean;
+  hyphenate: boolean;
   font: ComparisonFont;
   width: number;
   fontSize: number;
@@ -298,14 +306,20 @@ function RichOutput({
     <div ref={outputRef} style={{ width }}>
       <KnuthPlassParagraph
         style={typography}
-        className="engine-output local-output rich-output"
+        className={insets ? "engine-output local-output rich-output padded" : "engine-output local-output rich-output"}
         font={font.fileUrl}
         fonts={inlineFonts}
+        opticalMargin={profile === "product"}
+        hz={profile === "product" ? font.hzRange : undefined}
         similarityDemerits={profile === "product" ? 2000 : 0}
+        hyphenate={hyphenate}
+        spacing={profile === "product" ? productSpacing : undefined}
+        tracking={profile === "product" ? 0.03 : 0}
+        lastLineMinWidth={profile === "product" ? 0.33 : 0}
         lang="en"
         aria-label={`knuth-plass-wrap output in ${font.label}`}
       >
-        {inlineContent}
+        {content}
       </KnuthPlassParagraph>
       <span className="engine-status rich-status" role="status">
         <span aria-hidden="true" />
@@ -408,12 +422,14 @@ function MetricGrid({
     ["Lines", metrics.lines > 0 ? String(metrics.lines) : "—"],
     ["Hyphen breaks", String(metrics.hyphens)],
     ["Space spread", formatPx(metrics.gapSpread)],
+    ["Widest gap", formatPx(metrics.widestGap)],
     ["Last-line fill", formatPercent(metrics.lastLineFill)],
     ["Glyph-fit lines", String(metrics.microLines)],
   ];
 
   return (
-    <dl className="metric-grid" aria-label={`${engine} live measurements`}>
+    <dl className="metric-grid" aria-label={`${engine} live measurements`}
+      data-gap={metrics.widestGap} data-fill={metrics.lastLineFill} data-hyphens={metrics.hyphens}>
       {cells.map(([label, value]) => (
         <div key={label}>
           <dt>{label}</dt>
@@ -451,7 +467,7 @@ function EngineCard({
             <h3>{local ? "knuth-plass-wrap" : "Justif"}</h3>
           </div>
         </div>
-        <span className="version-chip">{local ? "local build" : `v${justifVersion}`}</span>
+        <span className="version-chip">v{local ? packageVersion : justifVersion}</span>
       </header>
 
       <div className="engine-feature-strip">
@@ -459,13 +475,13 @@ function EngineCard({
           <>
             <span>Rust / WASM</span>
             <span>Harfrust shaping</span>
-            <span>headless API</span>
+            <span>{richCase ? "React hydration" : "line records"}</span>
           </>
         ) : (
           <>
             <span>TypeScript</span>
             <span>Canvas + DOM</span>
-            <span>progressive</span>
+            <span>{richCase ? "inline clones" : "HTML enhancement"}</span>
           </>
         )}
       </div>
@@ -478,19 +494,20 @@ function EngineCard({
 
       <MetricGrid metrics={metrics} engine={engine} />
 
-      {richCase && (
-        <div className="semantic-result">
-          <span>{metrics.semanticNodes}</span>
-          {local
-            ? " original inline elements remain in the paragraph."
-            : " inline semantic elements remain in the enhanced paragraph."}
+      {richCase && metrics.originalLink !== null && (
+        <div className="semantic-result" data-original-link={metrics.originalLink}>
+          <strong>{metrics.originalLink ? "Original link" : "Cloned link"}</strong>
+          {" · "}{metrics.linkLines} {metrics.linkLines === 1 ? "line" : "lines"}.{" "}
+          {metrics.originalLink
+            ? "A listener attached directly to this link stays with it."
+            : "Use a listener on the paragraph to handle clicks on the clone."}
         </div>
       )}
 
       {metrics.overhang > 0.75 && (
         <p className="overhang-note">
           Edge paint reaches {metrics.overhang.toFixed(1)} px past the measure
-          {local ? "." : " (often intentional punctuation protrusion)."}
+          {" (includes hanging punctuation)."}
         </p>
       )}
     </article>
@@ -565,18 +582,22 @@ function LiveLab(): ReactNode {
   const [fontSize, setFontSize] = useState(caseId === "inline" ? 17 : 18);
   const [hyphenate, setHyphenate] = useState(true);
   const [profile, setProfile] = useState<Profile>("controlled");
+  const [padCode, setPadCode] = useState(false);
   const [customText, setCustomText] = useState("");
 
   const font =
     COMPARISON_FONTS.find((candidate) => candidate.id === fontId) ??
     COMPARISON_FONTS[0];
   const richCase = Boolean(activeCase.html) && !customText.trim();
+  const richRender = richCase || (caseId === "punctuation" && profile === "product");
+  const insets = richCase && padCode;
+  const manualOnly = richCase && profile === "controlled";
   const text = customText.trim() || activeCase.text;
   const html =
     customText.trim().length > 0
       ? escapeHtml(customText)
       : (activeCase.html ?? escapeHtml(activeCase.text));
-  const signature = `${caseId}-${fontId}-${width}-${fontSize}-${hyphenate}-${profile}-${text}`;
+  const signature = `${caseId}-${fontId}-${width}-${fontSize}-${hyphenate}-${profile}-${insets}-${text}`;
   const [metricsState, dispatch] = useReducer(metricsReducer, {
     signature,
     values: { local: EMPTY_METRICS, justif: EMPTY_METRICS },
@@ -588,6 +609,7 @@ function LiveLab(): ReactNode {
 
   const activateCase = (nextCase: ComparisonCase): void => {
     setCaseId(nextCase.id);
+    setPadCode(false);
     setFontId(nextCase.recommendedFont);
     setWidth(nextCase.recommendedWidth);
     setFontSize(
@@ -601,13 +623,13 @@ function LiveLab(): ReactNode {
     <section className="lab-section" id="live-lab" aria-labelledby="lab-title">
       <div className="section-heading lab-heading">
         <div>
-          <span className="section-number">01 / Live evidence</span>
+          <span className="section-number">01 / Browser comparison</span>
           <h2 id="lab-title">One input. Two engines.</h2>
         </div>
         <p>
           The panes use the same repository-bundled TTF, content-box width,
-          and font size. Both panes use manual hyphenation for rich HTML.
-          Measurements come from the painted text in this browser.
+          and font size. The numbers below each pane come from the text
+          rendered in this browser.
         </p>
       </div>
 
@@ -640,6 +662,18 @@ function LiveLab(): ReactNode {
           {activeCase.signal}
         </p>
       </div>
+
+      {richCase && (
+        <div className="inline-controls">
+          <label>
+            <input type="checkbox" checked={padCode} onChange={(event) => setPadCode(event.target.checked)} />
+            Add padding and a border to code
+          </label>
+          <span>{insets
+            ? "Both engines now measure the inline box. Try a narrower column."
+            : "Check whether each rendered link is the same DOM node as the original."}</span>
+        </div>
+      )}
 
       <div className="lab-controls">
         <ProfileSwitch value={profile} onChange={setProfile} />
@@ -699,13 +733,13 @@ function LiveLab(): ReactNode {
           <label className="check-control">
             <input
               type="checkbox"
-              checked={hyphenate && !richCase}
-              disabled={richCase}
+              checked={hyphenate && !manualOnly}
+              disabled={manualOnly}
               onChange={(event) => setHyphenate(event.target.checked)}
             />
             <span>
               Hyphenation
-              <small>{richCase ? "Manual breaks in rich HTML" : "English patterns in both engines"}</small>
+              <small>{manualOnly ? "Manual breaks in both panes" : "English patterns in both engines"}</small>
             </span>
           </label>
         </fieldset>
@@ -737,22 +771,25 @@ function LiveLab(): ReactNode {
         </strong>
         <span>
           {profile === "controlled"
-            ? "Nominal word-space stretch/shrink is matched at +50%/−20%. Local Hz/similarity and Justif’s extra microtype are off; each engine still keeps its own passes, penalties, emergency behavior, and hyphenation implementation."
-            : "knuth-plass-wrap enables similarity and ±2% wdth for plain text where the font supports it. Justif uses its defaults: wdth expansion, tracking, protrusion, hanging punctuation, and a one-third last-line target."}
+            ? "Both engines start with +50% stretch and −20% shrink for spaces. Extra microtype is off. Penalties and emergency breaks still differ. Rich HTML uses manual hyphenation in both panes."
+            : "Both rich renderers hang punctuation and target a 33% final line. Local tracking is capped at ±0.03 em. Roboto Flex also allows width adjustment."}
         </span>
       </div>
 
       <div className="comparison-overflow">
-        <div className="comparison-grid" key={richCase ? "rich" : signature}>
+        <div className={insets ? "comparison-grid with-insets" : "comparison-grid"} key={richCase ? "rich" : signature}>
           <EngineCard
             engine="local"
             metrics={metrics.local}
-            richCase={richCase}
+            richCase={richRender}
             width={width}
           >
             <Suspense fallback={<LoadingOutput width={width} />}>
-              {richCase ? (
+              {richRender ? (
                 <RichOutput
+                  content={richCase ? inlineContent : text}
+                  insets={insets}
+                  hyphenate={hyphenate && !manualOnly}
                   font={font}
                   width={width}
                   fontSize={fontSize}
@@ -778,7 +815,7 @@ function LiveLab(): ReactNode {
           <EngineCard
             engine="justif"
             metrics={metrics.justif}
-            richCase={richCase}
+            richCase={richRender}
             width={width}
           >
             <Suspense fallback={<LoadingOutput width={width} />}>
@@ -787,7 +824,7 @@ function LiveLab(): ReactNode {
                 html={html}
                 width={width}
                 fontSize={fontSize}
-                hyphenate={hyphenate && !richCase}
+                hyphenate={hyphenate && !manualOnly}
                 profile={profile}
                 signature={signature}
                 dispatch={dispatch}
@@ -797,14 +834,16 @@ function LiveLab(): ReactNode {
         </div>
       </div>
 
+      <BreakMap text={text} local={metrics.local.lineText} justif={metrics.justif.lineText} />
+
       <div className="measurement-key" role="note">
         <strong>How to read the live numbers</strong>
         <p>
-          “Space spread” is the widest minus narrowest painted inter-word gap
-          across non-final lines; lower can indicate a more even page color,
-          but it is not a universal quality score. “Glyph-fit lines” counts
-          lines with measurable wdth or tracking changes beyond ordinary
-          word-space justification.
+          “Widest gap” measures the largest space between words before the
+          final line. “Space spread” subtracts the smallest such space from
+          the largest. “Glyph-fit lines” counts lines with a width-axis or
+          tracking adjustment. Run <code>pnpm compare:justif</code> after building
+          the demo for a 15-width test of the Rich HTML sample in three browsers.
         </p>
       </div>
     </section>
@@ -817,12 +856,12 @@ function ArchitectureSection(): ReactNode {
       <div className="section-heading">
         <div>
           <span className="section-number">02 / Under the hood</span>
-          <h2 id="architecture-title">Same algorithmic family. Different boundary.</h2>
+          <h2 id="architecture-title">How each engine measures text</h2>
         </div>
         <p>
-          “Both use Knuth–Plass” is true and still incomplete. Their most
-          consequential decision is where font truth comes from and what shape
-          the result must keep.
+          Both engines choose line breaks across a paragraph and can render
+          rich HTML. Their measurements come from different places, and they
+          handle browser differences in different ways.
         </p>
       </div>
 
@@ -832,36 +871,36 @@ function ArchitectureSection(): ReactNode {
             <span>A</span>
             <div>
               <p>knuth-plass-wrap</p>
-              <h3>Own the measurement model</h3>
+              <h3>Measure a file or a CSS stack</h3>
             </div>
           </header>
           <ol>
             <li>
               <span>01</span>
               <div>
-                <strong>Read exact font bytes</strong>
-                <p>TTF/OTF input is parsed and shaped inside WASM.</p>
+                <strong>Resolve each style</strong>
+                <p>Use the browser’s font stack or supply font files. Only matching registered faces load.</p>
               </div>
             </li>
             <li>
               <span>02</span>
               <div>
-                <strong>Shape with Harfrust</strong>
-                <p>Glyph advances feed UAX #14 boxes, glue, and penalties.</p>
+                <strong>Measure styled text</strong>
+                <p>Harfrust shapes registered files. For CSS stacks, hidden spans measure advances in the browser.</p>
               </div>
             </li>
             <li>
               <span>03</span>
               <div>
                 <strong>Choose global breaks</strong>
-                <p>Active nodes accumulate cubic badness and demerits.</p>
+                <p>The solver weighs spacing and break penalties for the whole paragraph.</p>
               </div>
             </li>
             <li>
               <span>04</span>
               <div>
-                <strong>Return line records</strong>
-                <p>Render directly in HTML or React, or use the line data in Canvas, SVG and Node.</p>
+                <strong>Apply or export the lines</strong>
+                <p>The rich adapter styles the original tree and checks the result. The core also returns line records.</p>
               </div>
             </li>
           </ol>
@@ -872,7 +911,7 @@ function ArchitectureSection(): ReactNode {
             <span>B</span>
             <div>
               <p>Justif</p>
-              <h3>Meet the browser where it is</h3>
+              <h3>Measure the styled paragraph</h3>
             </div>
           </header>
           <ol>
@@ -887,21 +926,21 @@ function ArchitectureSection(): ReactNode {
               <span>02</span>
               <div>
                 <strong>Measure through the browser</strong>
-                <p>Canvas handles ordinary runs; DOM probes cover harder CSS.</p>
+                <p>Canvas measures ordinary runs. DOM probes handle more complex styles.</p>
               </div>
             </li>
             <li>
               <span>03</span>
               <div>
-                <strong>Break and allocate microtype</strong>
-                <p>Spacing, wdth, tracking, protrusion, and endings share the work.</p>
+                <strong>Choose breaks and fit the lines</strong>
+                <p>The engine balances word spacing, glyph width, tracking, optical margins and the final line.</p>
               </div>
             </li>
             <li>
               <span>04</span>
               <div>
-                <strong>Rewrite, verify, correct</strong>
-                <p>Inline spans and real break joints are checked against DOM geometry.</p>
+                <strong>Render and check the new tree</strong>
+                <p>The writer lays out cloned inline elements, checks the result and can adjust spacing.</p>
               </div>
             </li>
           </ol>
@@ -909,11 +948,11 @@ function ArchitectureSection(): ReactNode {
       </div>
 
       <div className="architecture-verdict">
-        <p>the actual fork in the road</p>
+        <p>How each engine delivers rich text</p>
         <div>
-          <strong>Deterministic, explicit font input</strong>
+          <strong>Keep the original elements</strong>
           <span aria-hidden="true">↔</span>
-          <strong>Faithful, progressive HTML integration</strong>
+          <strong>Measure and fit a cloned tree</strong>
         </div>
       </div>
     </section>
@@ -926,11 +965,11 @@ function ComparisonMatrix(): ReactNode {
       <div className="section-heading">
         <div>
           <span className="section-number">03 / Side-by-side</span>
-          <h2 id="matrix-title">The implementation ledger</h2>
+          <h2 id="matrix-title">What each engine supports</h2>
         </div>
         <p>
-          This comparison covers the code in this repo at v2.0.0 and
-          Justif v{justifVersion}.
+          Compare knuth-plass-wrap v{packageVersion} with Justif v{justifVersion}
+          for rich HTML, React integration and browser typography.
         </p>
       </div>
 
@@ -970,12 +1009,12 @@ function TradeoffsSection(): ReactNode {
       <div className="section-heading">
         <div>
           <span className="section-number">04 / Pros & cons</span>
-          <h2 id="tradeoffs-title">Choose the failure mode you can own.</h2>
+          <h2 id="tradeoffs-title">Which fits your website?</h2>
         </div>
         <p>
-          Neither project dominates every axis. The right choice follows your
-          rendering boundary, font access, semantic requirements, and tolerance
-          for browser-specific measurement work.
+          Start with the fonts and the markup your site already uses.
+          Check direct event handlers, the scripts you publish in, and how
+          often a reader sees a very short last line or an unusually wide space.
         </p>
       </div>
 
@@ -985,28 +1024,28 @@ function TradeoffsSection(): ReactNode {
             <span>A</span>
             <div>
               <p>knuth-plass-wrap</p>
-              <h3>Best when lines are your data</h3>
+              <h3>Keep control of the original HTML</h3>
             </div>
           </div>
           <div className="tradeoff-columns">
             <div>
               <h4>Advantages</h4>
               <ul>
-                <li>Shapes the supplied font and verifies each line at its final axis settings.</li>
-                <li>Headless line data works beyond ordinary article DOM.</li>
-                <li>Rust/WASM engine and reusable font handles isolate the core.</li>
-                <li>UAX #14 opportunities and 17 on-demand hyphenation tries.</li>
-                <li>Optional wdth-axis Hz adjustment measures the actual line text.</li>
+                <li>Keeps original links, refs and direct event listeners during rich reflow.</li>
+                <li>Hydrates a server-rendered React paragraph without replacing its inline elements.</li>
+                <li>Returns source offsets and reusable layout data for other renderers.</li>
+                <li>Offers 17 hyphenation dictionaries for plain and rich text.</li>
+                <li>Hangs punctuation and remeasures variable fonts at each fitted width.</li>
               </ul>
             </div>
             <div>
               <h4>Costs & limits</h4>
               <ul>
-                <li>Every typeface used in a rich paragraph needs a matching font file.</li>
+                <li>Browser font measurements can differ across devices.</li>
                 <li>Unsupported inline styles, missing glyphs and mixed directions use native wrapping.</li>
-                <li>Automatic hyphenation and per-line width adjustment apply to plain text.</li>
-                <li>writingMode is accepted but horizontal width is still the optimization axis.</li>
-                <li>The legacy KPHarfrustCard demo subtracts a 10 px safety allowance for measurement/render drift; this lab deliberately does not.</li>
+                <li>Width-axis adjustment needs registered files with a wdth axis.</li>
+                <li>WASM and font loading add work before the first optimized layout.</li>
+                <li>Arabic and Hebrew require browser measurement and a single direction.</li>
               </ul>
             </div>
           </div>
@@ -1017,7 +1056,7 @@ function TradeoffsSection(): ReactNode {
             <span>B</span>
             <div>
               <p>Justif</p>
-              <h3>Best when the paragraph must stay HTML</h3>
+              <h3>Fit existing editorial CSS</h3>
             </div>
           </div>
           <div className="tradeoff-columns">
@@ -1025,18 +1064,18 @@ function TradeoffsSection(): ReactNode {
               <h4>Advantages</h4>
               <ul>
                 <li>Progressively enhances existing markup and keeps native fallback.</li>
-                <li>Preserves wrapping links, emphasis, code, selection, search, and assistive semantics.</li>
-                <li>Supports richer microtype: protrusion, tracking, wdth, hanging punctuation, endings.</li>
-                <li>Tracks width changes and font loading; includes CJK kinsoku and pure RTL handling.</li>
+                <li>Measures decorated inline code and applies language patterns inside rich text.</li>
+                <li>Can adjust tracking, hang punctuation and target a minimum last-line width.</li>
+                <li>Covers Japanese break restrictions and single-direction Arabic or Hebrew.</li>
                 <li>No font-byte access or WASM bootstrap is required for the DOM API.</li>
               </ul>
             </div>
             <div>
               <h4>Costs & limits</h4>
               <ul>
-                <li>Canvas/DOM calibration and correction make the implementation browser-sensitive.</li>
-                <li>Mixed bidi, vertical text, Thai, Lao, Khmer, images, and forms fall back to browser layout.</li>
-                <li>Managed inline elements are clones; direct event listeners and old node references do not follow.</li>
+                <li>Font choice and measured spacing depend on the browser and installed fonts.</li>
+                <li>Mixed directions, vertical text, images and form controls can require native layout.</li>
+                <li>Cloned links need delegated handlers. An existing ref still points to the original link.</li>
                 <li>Style changes require a rescan. Content changes require a new controller.</li>
                 <li>Avoiding a first-paint reflow can mean render-blocking the enhancer.</li>
               </ul>
@@ -1048,18 +1087,18 @@ function TradeoffsSection(): ReactNode {
       <div className="decision-grid">
         <article>
           <span>Use A</span>
-          <h3>Custom renderer or controlled font pipeline</h3>
+          <h3>Interactive React articles</h3>
           <p>
-            Canvas, SVG, server output, export tools, or any system where line
-            records are more valuable than preserving arbitrary browser markup.
+            Choose the local adapter when a link already has a ref, a direct
+            listener or focus that needs to survive reflow. Use the CSS fonts or register files for width adjustment.
           </p>
         </article>
         <article>
           <span>Use B</span>
-          <h3>Long-form editorial HTML</h3>
+          <h3>Existing publication templates</h3>
           <p>
-            Articles, essays, and documentation where links, emphasis, code,
-            accessibility, and graceful no-JS fallback are non-negotiable.
+            Choose Justif for custom hyphenation patterns or its automatic script. Delegate
+            events to the surrounding paragraph.
           </p>
         </article>
         <article>
@@ -1082,13 +1121,12 @@ function MethodSection(): ReactNode {
       <div className="section-heading">
         <div>
           <span className="section-number">05 / Method & sources</span>
-          <h2 id="method-title">What this comparison does—and does not—prove.</h2>
+          <h2 id="method-title">How to read the results</h2>
         </div>
         <p>
-          The live examples are reproducible product behavior, not a universal
-          ranking. A single paragraph and width can favor one breakpoint path;
-          production evaluation should sweep widths, fonts, scripts, and real
-          document structures.
+          These examples measure line placement and spacing in your browser.
+          A small gap can come at the cost of more hyphens or a shorter final
+          line. Check the actual paragraph alongside the numbers.
         </p>
       </div>
 
@@ -1098,19 +1136,19 @@ function MethodSection(): ReactNode {
           <ul>
             <li>Exact same self-hosted font URL and bytes</li>
             <li>Same text, width, size, weight, line height, and language</li>
-            <li>Font loading completes before either engine runs</li>
+            <li>Rich HTML uses Source Sans 3 by default and DM Mono for code</li>
             <li>Matched-flex mode disables non-shared microtype</li>
-            <li>Visible metrics come from a common Range-based DOM reader</li>
+            <li>The same DOM Range reader measures both panes</li>
           </ul>
         </article>
         <article>
-          <span>Not a benchmark</span>
+          <span>Limits of the comparison</span>
           <ul>
-            <li>No performance ranking or end-to-end benchmark</li>
-            <li>Engine work and DOM enhancement cover different scopes</li>
-            <li>No warmup distribution or randomized engine order</li>
-            <li>No claim that lower space spread always means better type</li>
-            <li>Intentional protrusion is reported, not scored as failure</li>
+            <li>Timing is omitted because shaping and DOM enhancement involve different work</li>
+            <li>Link identity compares object references before and after enhancement</li>
+            <li>The local rich adapter may use native layout when a style is unsupported</li>
+            <li>The gap metrics exclude the last line</li>
+            <li>Edge measurements include intentional protrusion</li>
           </ul>
         </article>
         <article>
@@ -1143,10 +1181,10 @@ function MethodSection(): ReactNode {
           <strong>Justif release</strong>
           <small>Published package v{justifVersion} ↗</small>
         </a>
-        <a href={HN_THREAD} target="_blank" rel="noreferrer">
+        <a href={JUSTIF_DOCS} target="_blank" rel="noreferrer">
           <span>Source 03</span>
-          <strong>Show HN discussion</strong>
-          <small>Launch context, author clarifications, user reports ↗</small>
+          <strong>Justif integration guide</strong>
+          <small>Cloned elements, delegated handlers and browser support ↗</small>
         </a>
         <a href="https://justif.lyall.co/" target="_blank" rel="noreferrer">
           <span>Source 04</span>
@@ -1173,8 +1211,9 @@ export default function App(): ReactNode {
           <strong>Type systems / field report 01</strong>
         </a>
         <nav aria-label="Page sections">
-          <a href="#live-lab">Live lab</a>
-          <a href="#architecture">Architecture</a>
+          <a href="#tex">TeX reference</a>
+          <a href="#live-lab">Web lab</a>
+          <a href="#typography">Typography</a>
           <a href="#tradeoffs">Pros & cons</a>
           <a href="#method">Method</a>
         </nav>
@@ -1191,20 +1230,20 @@ export default function App(): ReactNode {
               <span>29 December 2026</span>
             </p>
             <h1 id="hero-title">
-              Same paragraph.{" "}
+              Knuth–Plass{" "}
               <br />
-              <em>Two philosophies.</em>
+              <em>in the browser.</em>
             </h1>
             <p className="hero-deck">
-              A code-grounded comparison of <strong>knuth-plass-wrap</strong>{" "}
-              and <strong>Justif</strong>, running side by side with the same font files.
+              Check <strong>knuth-plass-wrap</strong> against LuaLaTeX for line breaking
+              and against Justif for rich HTML in your browser.
             </p>
             <div className="hero-actions">
-              <a href="#live-lab">
-                Run the comparison <span aria-hidden="true">↓</span>
+              <a href="#tex">
+                Check TeX accuracy <span aria-hidden="true">↓</span>
               </a>
-              <a href={HN_THREAD} target="_blank" rel="noreferrer">
-                Read the HN launch <span aria-hidden="true">↗</span>
+              <a href="?case=inline#live-lab">
+                Compare rich HTML <span aria-hidden="true">↓</span>
               </a>
             </div>
           </div>
@@ -1212,35 +1251,35 @@ export default function App(): ReactNode {
           <div className="hero-thesis">
             <span className="hero-thesis-label">The short version</span>
             <p>
-              Both optimize paragraph-wide line breaks. The local repo wants to
-              <strong> own font shaping and return lines</strong>. Justif wants
-              to <strong> preserve the browser paragraph and enhance it</strong>.
+              A <strong>TeX profile</strong> lets you check each break against
+              a recorded LuaLaTeX run. The <strong>web profile</strong> keeps
+              your links, event handlers and React refs intact as the text reflows.
             </p>
-            <div className="thesis-axis" aria-label="Architectural spectrum">
+            <div className="thesis-axis" aria-label="Comparison methods">
               <div>
                 <span>A</span>
-                <strong>renderer</strong>
-                <small>font bytes in</small>
+                <strong>LuaLaTeX</strong>
+                <small>layout accuracy</small>
               </div>
               <i aria-hidden="true" />
               <div>
                 <span>B</span>
-                <strong>enhancer</strong>
-                <small>styled DOM in</small>
+                <strong>Justif</strong>
+                <small>HTML features</small>
               </div>
             </div>
             <p className="hero-thesis-note">
-              The better choice is determined less by Knuth–Plass itself than
-              by which boundary your product must preserve.
+              Try the rich HTML example. Change the width and watch where
+              the two engines choose different line endings.
             </p>
           </div>
         </section>
 
-        <div className="release-strip" aria-label="Compared releases">
+        <div className="release-strip" aria-label="Compared builds">
           <div>
             <span>A</span>
-            <strong>knuth-plass-wrap 2.0.0</strong>
-            <small>this working tree</small>
+            <strong>knuth-plass-wrap</strong>
+            <small>v{packageVersion}</small>
           </div>
           <div>
             <span>B</span>
@@ -1252,7 +1291,9 @@ export default function App(): ReactNode {
           </a>
         </div>
 
+        <TeXReference load={ensureEngineFont} />
         <LiveLab />
+        <TypographyLab />
         <ArchitectureSection />
         <ComparisonMatrix />
         <TradeoffsSection />
@@ -1265,7 +1306,7 @@ export default function App(): ReactNode {
           <p>
             Built from live source inspection and real browser output.
             <br />
-            No screenshot stand-ins; no generic-font approximation.
+            The TeX reference uses recorded line boxes. The web comparison runs in your browser.
           </p>
         </div>
         <div>
