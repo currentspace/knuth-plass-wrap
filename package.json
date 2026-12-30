@@ -1,6 +1,6 @@
 {
   "name": "knuth-plass-wrap",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "type": "module",
   "description": "Unicode-aware Knuth-Plass line breaking for the web, powered by HarfBuzz WASM",
   "license": "MIT",
@@ -89,6 +89,7 @@
     "test:tex": "node --import tsx scripts/compare-tex.mjs",
     "compare:justif": "node scripts/compare-justif.mjs",
     "test:metrics": "node scripts/test-layout-metrics.mjs",
+    "test:harfbuzz": "node scripts/test-harfbuzz.mjs",
     "test:browser": "node scripts/test-browser-layout.mjs",
     "test:e2e": "node --import tsx scripts/test-all-presets.ts",
     "test:e2e:pw": "playwright test",

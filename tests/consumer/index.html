@@ -6,8 +6,8 @@
     <script type="module">
       import { createElement, Suspense } from "react";
       import { createRoot } from "react-dom/client";
-      import { init, loadHyphenationLangs } from "knuth-plass-wrap/core";
-      import { KnuthPlassWrap } from "knuth-plass-wrap/react";
+      import { enhanceParagraph, enhanceRichParagraph, init, loadHyphenationLangs, loadHyphenationData } from "knuth-plass-wrap/core";
+      import { KnuthPlassWrap, useKnuthPlassWrap } from "knuth-plass-wrap/react";
       import fontUrl from "../../wasm/tests/fixtures/DMMono-Regular.ttf?url";
 
       await init();
@@ -25,8 +25,60 @@
         lineWidth: 140,
         hyphenate: true,
       };
-      createRoot(document.querySelector("main")).render(
+      const root = createRoot(document.querySelector("main"), {
+        onRecoverableError(error) { throw error.cause ?? error; },
+      });
+      function Hook(overrides) {
+        const { lines } = useKnuthPlassWrap({ ...props, fontData, lang: "EN_us", ...overrides });
+        return createElement("section", { className: "hook" }, lines.map((l) => l.text).join("|"));
+      }
+      let serial = 0;
+      globalThis.fixture = {
+        render(overrides) {
+          root.render(overrides && createElement(Suspense, { fallback: "Loading" },
+            createElement(KnuthPlassWrap, { ...props, fontData, ...overrides, key: ++serial, className: "retry" })));
+        },
+        replace(bytes) {
+          loadHyphenationData("fi_FI", new Uint8Array(bytes));
+        },
+        async live() {
+          const sample = { text: "kahvi", lang: "fi-FI", lineWidth: 39 };
+          root.render(createElement(Suspense, { fallback: "Loading" },
+            createElement(KnuthPlassWrap, { ...props, ...sample, fontData, className: "live" }),
+            createElement(Hook, sample)));
+          const views = [enhanceParagraph, enhanceRichParagraph].map((enhance) => {
+            const element = document.createElement("p");
+            element.style.cssText = "width: 39px; font-size: 16px";
+            element.textContent = sample.text;
+            document.body.append(element);
+            return enhance(element, { font: fontData, lang: sample.lang, hyphenate: true });
+          });
+          this.status = () => views.map((view) => view.status);
+          this.release = () => views.forEach((view) => view.destroy());
+          await Promise.all(views.map((view) => view.ready));
+        },
+        async share() {
+          const p = document.createElement("p");
+          p.textContent = props.text;
+          p.style.width = "300px";
+          document.body.append(p);
+          const plain = enhanceParagraph(p, { font: "/font.woff2" });
+          const richText = document.createElement("p");
+          richText.innerHTML = "Normal <em>italic</em> normal";
+          richText.style.cssText = "font: 16px serif; width: 400px";
+          document.body.append(richText);
+          const rich = enhanceRichParagraph(richText, { fonts: [
+            { family: "serif", source: "/font.woff2" },
+            { family: "serif", source: "/font.woff2", style: "italic" },
+          ] });
+          await Promise.all([plain.ready, rich.ready]);
+          this.release = () => { rich.destroy(); plain.destroy(); };
+          return [plain.status, rich.status, document.fonts.size];
+        },
+      };
+      root.render(
         createElement(Suspense, { fallback: "Loading" },
+          createElement(Hook),
           createElement(KnuthPlassWrap, { ...props, className: "missing", fontUrl: "/absent.ttf" }),
           createElement(KnuthPlassWrap, { ...props, className: "invalid", fontData: new ArrayBuffer(24), fallback: "Available offline" }),
           createElement(KnuthPlassWrap, { ...props, className: "no-font" }),

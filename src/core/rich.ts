@@ -1,6 +1,7 @@
+import { rtlText, stretchPercent } from "./typography.js";
 import { acquireFace, contentWidth, type Face } from "./browser-fonts.js";
 import { retainedHandle, retainFont } from "./font-pool.js";
-import { dictionaryKey, hasHyphenationData, loadHyphenationLangs } from "./hyphenation.js";
+import { dictionaryVersion, missingDictionary, loadHyphenationLangs, subscribeDictionaries } from "./hyphenation.js";
 import { collectLeaves, clearStyles, copyRich, unsupportedTree, verifyLines, displayParts, restoreParts, retainMarks } from "./rich-dom.js";
 import { browserMeasurements } from "./browser-measure.js";
 import { composeRuns, type RichLayoutResult, type RichLayoutOptions, type TextRun } from "./runs.js";
@@ -98,7 +99,7 @@ export function attachParagraph(
   const attempted = new Set<string>();
   const shorthand = options.font ? { family: "", source: options.font } : undefined;
   const assets = new Map<RichFont, { ready: Promise<void>; face?: Face; error?: string }>();
-  const release: (() => void)[] = [];
+  const release = new Set<() => void>();
   let snapshot: RichStatus = { status: "loading", reason: null, layout: null };
   let tree: ReturnType<typeof collectLeaves> | undefined;
   let observer: ResizeObserver | undefined;
@@ -107,7 +108,8 @@ export function attachParagraph(
   let lastWidth = 0;
   let marksInstalled = false;
   let restoreWrapping: (() => void) | undefined;
-  const dictionaries = new Set<string>();
+  const failedDictionaries = new Set<string>();
+  const versions = new Map<string, number>();
 
   function update(next: RichStatus) {
     snapshot = next;
@@ -130,7 +132,7 @@ export function attachParagraph(
     observer?.disconnect();
     mutation?.disconnect();
     if (pending !== undefined) cancelAnimationFrame(pending);
-    if (observer) document.fonts.removeEventListener("loadingdone", fontChange);
+    if (useBrowser && observer) document.fonts.removeEventListener("loadingdone", fontChange);
     root.removeEventListener("copy", copyRich);
     if (tree) {
       clearStyles(tree.leaves);
@@ -138,7 +140,8 @@ export function attachParagraph(
       tree.restore();
       tree = undefined;
     }
-    for (const cleanup of release.splice(0)) cleanup();
+    for (const cleanup of release) cleanup();
+    release.clear();
     assets.clear();
   }
 
@@ -150,7 +153,7 @@ export function attachParagraph(
   function schedule() {
     pending ??= requestAnimationFrame(() => {
       pending = undefined;
-      void refresh();
+      void refreshLayout();
     });
   }
 
@@ -163,13 +166,17 @@ export function attachParagraph(
     const existing = assets.get(entry);
     if (existing) return existing;
     const lease = acquireFace(entry.source, entry.style);
-    release.push(lease.release);
+    release.add(lease.release);
     const asset: { ready: Promise<void>; face?: Face; error?: string } = {
       ready: lease.ready.then((face) => {
         if (!tree) return;
-        release.push(retainFont(face.data));
+        release.add(retainFont(face.data));
         asset.face = face;
-      }).catch((error: unknown) => { asset.error = errorText(error); }),
+      }).catch((error: unknown) => {
+        lease.release();
+        release.delete(lease.release);
+        asset.error = errorText(error);
+      }),
     };
     assets.set(entry, asset);
     return asset;
@@ -182,10 +189,8 @@ export function attachParagraph(
     const primary = families(base.fontFamily)[0];
     const browser = useBrowser ? browserMeasurements(advances, !!options.opticalMargin) : undefined;
     const rtl = base.direction === "rtl";
-    const rtlText = /[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(root.textContent);
-    if (rtl !== rtlText || (rtl && (!browser ||
-        /[^\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Common}\p{Script=Inherited}]/u.test(root.textContent)))) {
-      native("unsupported-content", "RTL requires a single-direction paragraph and browser measurement"); return;
+    if (rtl !== rtlText(root.textContent)) {
+      native("unsupported-content", "RTL requires a single-direction paragraph with matching direction"); return;
     }
     const lang = options.lang ?? root.closest("[lang]")?.getAttribute("lang") ?? "en";
     const width = base.display === "none" ? 0 : contentWidth(base);
@@ -194,6 +199,8 @@ export function attachParagraph(
 
     const resolved = new Map<HTMLElement, Resolved>();
     const loading = new Set<Promise<void>>();
+    const requested = new Set<string>();
+    versions.clear();
     const textParents = new Set(tree.leaves.filter((leaf) => !leaf.break).map((leaf) => leaf.parent));
     for (const leaf of tree.leaves) { leaf.leading = 0; leaf.trailing = 0; }
     for (const parent of tree.parents) {
@@ -219,10 +226,19 @@ export function attachParagraph(
       const names = families(css.fontFamily);
       const fontSize = parseFloat(css.fontSize);
       const fontWeight = parseFloat(css.fontWeight);
-      const fontStretch = parseFloat(css.getPropertyValue("font-stretch")) || 100;
+      const fontStretch = stretchPercent(css.getPropertyValue("font-stretch"));
       const fontStyle = css.fontStyle.startsWith("oblique") ? "oblique" : css.fontStyle as "normal" | "italic";
       const localLang = parent.closest<HTMLElement>("[lang]");
       const language = localLang && localLang !== root && root.contains(localLang) ? localLang.lang : lang;
+      // Start dictionary and file loads together, once per language.
+      const hyphenate = !rtl && !!options.hyphenate && css.hyphens !== "none" && css.whiteSpace !== "nowrap";
+      const key = hyphenate && missingDictionary(language);
+      if (hyphenate && (!key || failedDictionaries.has(key))) versions.set(language, dictionaryVersion(language));
+      if (key && !failedDictionaries.has(key) && !requested.has(key)) {
+        requested.add(key);
+        // Missing dictionaries leave authored opportunities available.
+        loading.add(loadHyphenationLangs([key]).catch(() => { failedDictionaries.add(key); }));
+      }
       let face: Face | undefined;
       let handle: number;
       if (browser) {
@@ -254,12 +270,6 @@ export function attachParagraph(
           native("font-unavailable", failed ?? "No registered face for " + css.fontFamily); return;
         }
         handle = retainedHandle(face.data);
-      }
-      const hyphenate = !rtl && !!options.hyphenate && css.hyphens !== "none" && css.whiteSpace !== "nowrap";
-      const key = dictionaryKey(language);
-      if (hyphenate && /^[a-z]{2}$/u.test(key) && !hasHyphenationData(key) && !dictionaries.has(key)) {
-        // Missing dictionaries leave authored opportunities available.
-        loading.add(loadHyphenationLangs([key]).catch(() => undefined).then(() => { dictionaries.add(key); }));
       }
       resolved.set(parent, {
         face,
@@ -293,7 +303,7 @@ export function attachParagraph(
     if (layout.lines.some((line) => line.missingGlyphs)) { native("missing-glyph", "Incomplete font coverage"); return; }
     if (!layout.lines.length || layout.lines.some((line) => line.overfull)) { native("overfull", "No layout fits this width"); return; }
     if (!marksInstalled && (layout.fragments.length > tree.leaves.length || layout.breaks.some((b) => b.syntheticHyphen))) {
-      release.push(retainMarks(root));
+      release.add(retainMarks(root));
       marksInstalled = true;
     }
     const leaves = displayParts(tree.leaves, layout);
@@ -356,7 +366,8 @@ export function attachParagraph(
       const axes: string[] = [];
       if (style.opsz) axes.push('"opsz" ' + String(style.opsz));
       if (style.fontStyle !== "normal") axes.push('"ital" 1', '"slnt" -12');
-      if (part.fontStretch !== 100) axes.push('"wdth" ' + String(part.fontStretch));
+      // An explicit 100 is needed only to override a non-normal inherited stretch.
+      if (part.fontStretch !== 100 || style.fontStretch !== 100) axes.push('"wdth" ' + String(part.fontStretch));
       const margin = margins.get(i);
       // Chromium can wrap before it accounts for a negative end margin
       // on a nested syllable. Deduct the protrusion before the text and
@@ -402,7 +413,15 @@ export function attachParagraph(
     update({ status: "enhanced", reason: null, layout });
   }
 
-  async function refresh(): Promise<void> {
+  function refresh(): Promise<void> {
+    // Explicit refresh retries transient failures. Resize and font events
+    // must not turn a missing file into a continuous stream of requests.
+    failedDictionaries.clear();
+    for (const [entry, asset] of assets) if (asset.error !== undefined) assets.delete(entry);
+    return refreshLayout();
+  }
+
+  async function refreshLayout(): Promise<void> {
     try { await render(); }
     catch (error) { native("layout-error", errorText(error)); }
   }
@@ -423,7 +442,14 @@ export function attachParagraph(
       }
       tree = collectLeaves(root, prepared);
       root.addEventListener("copy", copyRich);
-      document.fonts.addEventListener("loadingdone", fontChange);
+      if (useBrowser) document.fonts.addEventListener("loadingdone", fontChange);
+      if (options.hyphenate) {
+        release.add(subscribeDictionaries(() => {
+          for (const [tag, version] of versions) {
+            if (dictionaryVersion(tag) !== version) { schedule(); break; }
+          }
+        }));
+      }
       observer = new ResizeObserver(([entry]) => {
         if (Math.abs(entry.contentRect.width - lastWidth) > 0.01) schedule();
       });

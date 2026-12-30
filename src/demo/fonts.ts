@@ -1,6 +1,6 @@
 import type { Font, WdthRange } from "../lib/types";
 import { detectWdthSupport } from "../lib/measure";
-import { registerFontBinary, registerFontBinaryMap } from "../lib/resolve-font-binary";
+import { fontSource } from "../core/font-source";
 import { init as initWasm } from "../core/wasm";
 
 export const FONT_CSS_URLS = [
@@ -87,16 +87,10 @@ export interface HarfrustFontLoadResult extends FontLoadResult {
   fontBinaryMap?: Record<number, ArrayBuffer>;
 }
 
-const _binaryCache = new Map<string, Promise<ArrayBuffer>>();
-function fetchFontBinary(url: string): Promise<ArrayBuffer> {
-  let p = _binaryCache.get(url);
-  if (p) return p;
-  p = fetch(url).then((r) => {
-    if (!r.ok) throw new Error(`Failed to fetch font from ${url}: ${r.status}`);
-    return r.arrayBuffer();
-  });
-  _binaryCache.set(url, p);
-  return p;
+async function fetchFontBinary(url: string): Promise<ArrayBuffer> {
+  const data = await fontSource(url).ready;
+  if (data instanceof Error) throw data;
+  return data;
 }
 
 const _harfrustReadyCache = new Map<number, Promise<HarfrustFontLoadResult>>();
@@ -114,18 +108,9 @@ export function fontAndHarfrustReady(fontIdx: number): Promise<HarfrustFontLoadR
       loadFontData(fontIdx),
       Promise.all(binaryPromises),
       initWasm(),
-    ]).then(async ([fontData, weightEntries]) => {
-      const binaryMap: Record<number, ArrayBuffer> = {};
-      const regEntries: { binary: ArrayBuffer; weight: number }[] = [];
-      for (const [w, buf] of weightEntries) {
-        binaryMap[w] = buf;
-        regEntries.push({ binary: buf, weight: w });
-      }
-      const bareFamily = font.family.split(",")[0].trim().replace(/"/g, "");
-      const { ready } = registerFontBinaryMap(bareFamily, regEntries);
-      await ready;
-      return { ...fontData, fontBinary: new ArrayBuffer(0), fontBinaryMap: binaryMap };
-    });
+    ]).then(([fontData, weightEntries]) => ({
+      ...fontData, fontBinary: new ArrayBuffer(0), fontBinaryMap: Object.fromEntries(weightEntries),
+    }));
   } else {
     p = Promise.all([
       loadFontData(fontIdx),
@@ -133,14 +118,7 @@ export function fontAndHarfrustReady(fontIdx: number): Promise<HarfrustFontLoadR
         ? Promise.resolve(new ArrayBuffer(0))
         : fetchFontBinary(font.fontUrl),
       initWasm(),
-    ]).then(async ([fontData, fontBinary]) => {
-      if (fontBinary.byteLength > 0) {
-        const bareFamily = font.family.split(",")[0].trim().replace(/"/g, "");
-        const { ready } = registerFontBinary(bareFamily, fontBinary);
-        await ready;
-      }
-      return { ...fontData, fontBinary };
-    });
+    ]).then(([fontData, fontBinary]) => ({ ...fontData, fontBinary }));
   }
 
   _harfrustReadyCache.set(fontIdx, p);

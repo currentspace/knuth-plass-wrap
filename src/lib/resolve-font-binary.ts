@@ -1,95 +1,91 @@
-/**
- * Registers a font binary (ArrayBuffer) under a scoped @font-face name so the
- * browser renders text with the exact same bytes that HarfBuzz/harfrust shapes.
- *
- * The scoped name avoids conflicts with any other @font-face entries the page
- * may have for the same family (e.g. subsetted Google Fonts WOFF2 files).
- */
+// Preparing a face can suspend. Only a committed view should change the
+// document's font set. Explicit public registrations last for the page.
+const browser = typeof document !== "undefined" && typeof FontFace !== "undefined";
+let serial = 0;
 
-const _isBrowser =
-  typeof document !== "undefined" && typeof FontFace !== "undefined";
-
-let _counter = 0;
 interface FontRegistration {
   name: string;
   ready: Promise<void>;
-  /** Inspect after ready settles. Failed faces are never added to document.fonts. */
   readonly error: Error | null;
 }
 
-function registration(name: string, faces: FontFace[]): FontRegistration {
+function prepare(name: string, faces: FontFace[]) {
+  let users = 0;
   let error: Error | null = null;
   const ready = Promise.all(faces.map((face) => face.load())).then(
-    (loaded) => { for (const face of loaded) document.fonts.add(face); },
+    () => undefined,
     (cause: unknown) => { error = cause instanceof Error ? cause : new Error(String(cause)); },
   );
-  return { name, ready, get error() { return error; } };
+  return {
+    name, ready, faces,
+    get error() { return error; },
+    retain() {
+      if (++users === 1) for (const face of faces) document.fonts.add(face);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        if (--users === 0) for (const face of faces) document.fonts.delete(face);
+      };
+    },
+  };
 }
 
-const _cache = new WeakMap<ArrayBuffer, FontRegistration>();
+type Prepared = ReturnType<typeof prepare>;
+const singles = new WeakMap<ArrayBuffer, Map<string, Prepared>>();
 
-/**
- * Register a font binary as an @font-face with a unique scoped family name.
- *
- * The same ArrayBuffer identity always returns the same scoped name.
- * The returned `ready` promise resolves once the FontFace is loaded and added
- * to `document.fonts`. Await it before measuring text with this font.
- *
- * @param family - Human-readable family name (used to build the scoped name)
- * @param binary - Full (non-subsetted) font file bytes (TTF/OTF/WOFF2)
- * @returns `{ name, ready }` — scoped family name and load promise
- */
-export function registerFontBinary(
-  family: string,
-  binary: ArrayBuffer,
-): FontRegistration {
-  if (!_isBrowser) {
-    return { name: family, ready: Promise.resolve(), error: null };
-  }
-
-  const cached = _cache.get(binary);
-  if (cached) return cached;
-
+function scopedName(family: string) {
   const bare = family.split(",")[0].trim().replace(/"/g, "");
-  const id = ++_counter;
-  const scopedName = `__kp_${bare}_${id}`;
+  return `__kp_${bare}_${++serial}`;
+}
 
-  const face = new FontFace(scopedName, binary, {
-    weight: "1 1000",
-    stretch: "25% 200%",
-  });
-  const entry = registration(scopedName, [face]);
-  _cache.set(binary, entry);
+/** @internal Share loaded faces only when their CSS descriptors match. */
+export function prepareFontBinary(family: string, binary: ArrayBuffer, style = "normal"): Prepared {
+  const styles = singles.get(binary) ?? new Map<string, Prepared>();
+  const cached = styles.get(style);
+  if (cached) return cached;
+  const name = scopedName(family);
+  const entry = prepare(name, [new FontFace(name, binary, {
+    style, weight: "1 1000", stretch: "25% 200%",
+  })]);
+  styles.set(style, entry);
+  singles.set(binary, styles);
   return entry;
 }
 
-/**
- * Register multiple font binaries (one per weight) under a single scoped
- * @font-face family name. Used for static font families that ship separate
- * files per weight (e.g. `Roboto-Regular.woff2`, `Roboto-Bold.woff2`).
- *
- * Each entry becomes a separate FontFace with a narrow weight descriptor so
- * the browser selects the correct face for the CSS `font-weight`.
- *
- * @param family  - Human-readable family name
- * @param entries - Array of `{ binary, weight }` pairs
- * @returns `{ name, ready }` — scoped family name and a promise that resolves
- *          when all FontFaces are loaded
- */
+/** @internal Each static font has its own CSS weight in the shared family. */
+export function prepareFontBinaryMap(
+  family: string,
+  entries: { binary: ArrayBuffer; weight: number }[],
+): Prepared {
+  const name = scopedName(family);
+  return prepare(name, entries.map(({ binary, weight }) =>
+    new FontFace(name, binary, { weight: String(weight), stretch: "25% 200%" }),
+  ));
+}
+
+const permanent = new WeakMap<Prepared, FontRegistration>();
+function register(entry: Prepared): FontRegistration {
+  const cached = permanent.get(entry);
+  if (cached) return cached;
+  const ready = entry.ready.then(() => { if (!entry.error) entry.retain(); });
+  const result = { name: entry.name, ready, get error() { return entry.error; } };
+  permanent.set(entry, result);
+  return result;
+}
+
+/** Register a scoped face for the page. Await ready before measuring.
+ * The same ArrayBuffer identity returns the same registration. */
+export function registerFontBinary(family: string, binary: ArrayBuffer): FontRegistration {
+  if (!browser) return { name: family, ready: Promise.resolve(), error: null };
+  return register(prepareFontBinary(family, binary));
+}
+
+/** Register a scoped static family with one binary per CSS weight. */
 export function registerFontBinaryMap(
   family: string,
   entries: { binary: ArrayBuffer; weight: number }[],
 ): FontRegistration {
-  if (!_isBrowser) {
-    return { name: family, ready: Promise.resolve(), error: null };
-  }
-
-  const bare = family.split(",")[0].trim().replace(/"/g, "");
-  const id = ++_counter;
-  const scopedName = `__kp_${bare}_${id}`;
-
-  const faces = entries.map(({ binary, weight }) =>
-    new FontFace(scopedName, binary, { weight: String(weight), stretch: "25% 200%" }),
-  );
-  return registration(scopedName, faces);
+  if (!browser) return { name: family, ready: Promise.resolve(), error: null };
+  return register(prepareFontBinaryMap(family, entries));
 }

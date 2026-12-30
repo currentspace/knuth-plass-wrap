@@ -1,7 +1,8 @@
 import { Suspense, use, useMemo, useState, type ReactNode } from "react";
 import { KnuthPlassParagraph } from "../react/KnuthPlassParagraph";
 import { layoutRuns } from "../core/runs";
-import { registerLayoutFont, unregisterLayoutFont } from "../core/wasm";
+import { retainFont, retainedHandle } from "../core/font-pool";
+import { loadHyphenationLangs } from "../core/hyphenation";
 import { COMPARISON_FONTS, type ComparisonFont } from "./comparison-data";
 import { compareLines, sampleLines, sampleRuns, type Sample } from "./tex-sample";
 import reference from "./tex-reference.json";
@@ -18,18 +19,21 @@ function compose(sample: Sample, font: ComparisonFont, load: Loader) {
   let result = results.get(sample);
   if (!result) {
     const faces = sample.spans.some((span) => span.file) ? [font, mono] : [font];
-    result = Promise.all(faces.map(load)).then((assets) => {
+    result = Promise.all(faces.map(load)).then(async (assets) => {
+      if (sample.auto) await loadHyphenationLangs(["en"]);
+      const releases: (() => void)[] = [];
       const handles = new Map<string, number>();
       try {
         for (const [i, asset] of assets.entries()) {
-          handles.set(faces[i].fileLabel, registerLayoutFont(asset));
+          releases.push(retainFont(asset));
+          handles.set(faces[i].fileLabel, retainedHandle(asset));
         }
         const runs = sampleRuns(sample, handles);
         return sample.columns.map(({ width }) => sampleLines(layoutRuns(runs, {
           profile: "tex", lineWidth: width, hyphenate: sample.auto,
         })));
       } finally {
-        for (const handle of handles.values()) unregisterLayoutFont(handle);
+        for (const release of releases) release();
       }
     });
     results.set(sample, result);

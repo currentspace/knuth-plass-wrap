@@ -1,3 +1,4 @@
+import { supportedText } from "./typography.js";
 import type { RichLayoutResult } from "./runs.js";
 import { splitUnits } from "./runs.js";
 
@@ -20,7 +21,7 @@ export interface Leaf {
 
 export function unsupportedTree(root: HTMLElement): boolean {
   return root.isContentEditable || !root.textContent.trim() ||
-    /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Common}\p{Script=Inherited}]|[\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(root.textContent) ||
+    !supportedText(root.textContent) ||
     Array.from(root.querySelectorAll("*")).some((node) =>
       !(node instanceof HTMLElement) || !supportedInline(node.localName) || node.isContentEditable);
 }
@@ -118,7 +119,7 @@ export function displayParts(leaves: Leaf[], layout: RichLayoutResult): Leaf[] {
     const authored = leaf.text.endsWith("\u00ad");
     const last = layout.fragments[pos - 1];
     const line = layout.lines[last.lineIndex];
-    const edge = line.breakKind === "unicode" && line.end === pos;
+    const edge = line.end === pos && (line.breakKind === "unicode" || line.breakKind === "hyphen");
     if (count <= 1 && !authored && !edge && leaf.parts?.length !== 1) {
       joinParts(leaf);
       result.push(leaf);

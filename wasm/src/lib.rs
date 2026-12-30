@@ -1,6 +1,9 @@
 mod runs;
 
-use harfrust::{Direction, Feature, FontRef, ShaperData, ShaperInstance, Tag, UnicodeBuffer};
+use harfrust::{
+    shape, unicode, Buffer, Direction, Feature, Font, Script, ShapeOptions, ShapePlan,
+    ShapePlanKey, ShaperFont, Tag,
+};
 use icu_segmenter::LineSegmenter;
 use serde::Serialize;
 use std::cell::RefCell;
@@ -26,6 +29,8 @@ const FIT_DEM: f64 = 3000.0;
 const WIDOW_PENALTY: f64 = 50.0;
 const HYPHEN_PENALTY: f64 = 50.0;
 const MAX_SHAPE_CACHE_ENTRIES: usize = 4096;
+const MAX_SHAPE_PLANS: usize = 16;
+const MAX_FONT_INSTANCES: usize = 8;
 const MAX_CACHE_KEY_BYTES: usize = 512;
 const SPACE_SHRINK_RATIO: f64 = 0.2;
 
@@ -48,8 +53,8 @@ thread_local! {
 }
 
 struct RegisteredFont {
-    data: Vec<u8>,
-    shaper: Option<ShaperData>,
+    // Font owns the bytes and shares parsed tables and layout caches across instances.
+    font: Option<Font>,
     shape_cache: ShapeCache,
 }
 
@@ -59,7 +64,7 @@ thread_local! {
 }
 
 #[wasm_bindgen]
-pub fn register_layout_font(font_data: &[u8]) -> u32 {
+pub fn register_layout_font(font_data: Vec<u8>) -> u32 {
     let handle = NEXT_FONT_HANDLE.with(|next| {
         let mut next = next.borrow_mut();
         let handle = *next;
@@ -71,10 +76,7 @@ pub fn register_layout_font(font_data: &[u8]) -> u32 {
         registry.borrow_mut().insert(
             handle,
             RegisteredFont {
-                data: font_data.to_vec(),
-                shaper: FontRef::new(font_data)
-                    .ok()
-                    .map(|font| ShaperData::new(&font)),
+                font: Font::new(font_data, 0),
                 shape_cache: ShapeCache::default(),
             },
         );
@@ -91,32 +93,52 @@ pub fn unregister_layout_font(handle: u32) -> bool {
 /// Load hyphenation trie data for a language. Must be called before
 /// `layout_paragraph` with `hyphenate=true` for that language.
 #[wasm_bindgen]
-pub fn load_hyphenation_data(lang: &str, data: &[u8]) {
-    TRIE_CACHE.with(|c| c.borrow_mut().insert(lang.to_string(), data.to_vec()));
+pub fn load_hyphenation_data(lang: &str, data: Vec<u8>) -> Result<(), JsError> {
+    if !hypher_dynamic::valid_trie(&data) {
+        return Err(JsError::new("Invalid hyphenation trie"));
+    }
+    TRIE_CACHE.with(|c| {
+        c.borrow_mut()
+            .insert(dictionary_tag(lang).into_owned(), data)
+    });
+    Ok(())
+}
+
+// Keep the original BCP 47 language for shaping. Only dictionary keys
+// ignore case and treat the two common subtag separators as equivalent.
+fn dictionary_tag(tag: &str) -> std::borrow::Cow<'_, str> {
+    if tag.bytes().any(|c| c == b'_' || c.is_ascii_uppercase()) {
+        tag.replace('_', "-").to_ascii_lowercase().into()
+    } else {
+        tag.into()
+    }
 }
 
 /// Check if hyphenation data has been loaded for a language.
 #[wasm_bindgen]
 pub fn has_hyphenation_data(lang: &str) -> bool {
-    TRIE_CACHE.with(|c| c.borrow().contains_key(lang))
+    TRIE_CACHE.with(|c| c.borrow().contains_key(dictionary_tag(lang).as_ref()))
 }
 
 fn hyphenate_word<'a>(word: &'a str, lang_code: &str) -> Vec<&'a str> {
     TRIE_CACHE.with(|c| {
         let cache = c.borrow();
-        let primary = lang_code
-            .split(['-', '_'])
-            .next()
-            .unwrap_or(lang_code)
-            .to_ascii_lowercase();
-        let key = if cache.contains_key(lang_code) {
-            lang_code
-        } else {
-            &primary
-        };
-        match cache.get(key) {
+        let tag = dictionary_tag(lang_code);
+        let primary = tag.split('-').next().unwrap();
+        // Hypher ships a single Norwegian trie for both written forms.
+        let trie = cache
+            .get(tag.as_ref())
+            .or_else(|| cache.get(primary))
+            .or_else(|| match primary {
+                "nb" | "nn" => cache.get("no"),
+                _ => None,
+            });
+        match trie {
             Some(trie_data) => {
-                let (l, r) = hypher_dynamic::default_bounds(key);
+                let (l, r) = hypher_dynamic::default_bounds(primary);
+                if word.chars().take(l + r).count() < l + r {
+                    return vec![word];
+                }
                 hypher_dynamic::hyphenate(word, trie_data, l, r).collect()
             }
             None => vec![word], // graceful degradation: no hyphenation
@@ -238,9 +260,8 @@ struct Item {
 }
 
 fn shape_word_advance_uncached(
-    font_ref: &FontRef,
-    shaper_data: &ShaperData,
-    instance: Option<&ShaperInstance>,
+    font_ref: &Font,
+    instance: Option<&Font>,
     text: &str,
     font_size_px: f64,
     features: &[Feature],
@@ -248,16 +269,16 @@ fn shape_word_advance_uncached(
     dir: &str,
 ) -> f64 {
     measure_run(
-        font_ref,
-        shaper_data,
-        instance,
+        &mut Vec::new(),
+        instance.unwrap_or(font_ref),
         text,
         font_size_px,
         features,
         lang,
         dir,
+        false,
     )
-    .advance
+    .map_or(0., |m| m.advance)
 }
 
 #[derive(Clone, Copy)]
@@ -266,11 +287,11 @@ struct Measurement {
     missing: bool,
 }
 
-fn shape_buffer(text: &str, lang: &str, dir: &str) -> UnicodeBuffer {
-    let mut buffer = UnicodeBuffer::new();
+fn shape_buffer(text: &str, lang: &str, dir: &str) -> Buffer {
+    let mut buffer = Buffer::new();
     buffer.push_str(text);
     if let Ok(language) = lang.parse() {
-        buffer.set_language(language);
+        buffer.set_language(Some(language));
     }
     match dir {
         "ltr" => buffer.set_direction(Direction::LeftToRight),
@@ -281,46 +302,193 @@ fn shape_buffer(text: &str, lang: &str, dir: &str) -> UnicodeBuffer {
     buffer
 }
 
+// Both advance measurement and break-safety probes need the same scale,
+// tracking size and failure checks. HarfRust can return Ok with an incomplete
+// buffer if shaping exceeded its work or memory budget.
+fn shape_run(
+    plans: &mut Vec<ShapePlan>,
+    font: &Font,
+    mut buffer: Buffer,
+    font_size_px: f64,
+    features: &[Feature],
+    tex: bool,
+) -> Option<(Buffer, f64)> {
+    let mut shaper = ShaperFont::new(font);
+    let upem = i32::from(shaper.units_per_em());
+    if upem == 0 || !buffer.allocation_successful() {
+        return None;
+    }
+    // LuaHBTeX uses integer design units. For CSS, keep fractional variation
+    // and positioning adjustments until the whole run has been measured.
+    let scale = if tex { upem } else { upem * 64 };
+    shaper.set_scale(scale);
+    // Plans belong to one font. Let HarfRust decide whether a different
+    // variation location can still use the same lookups.
+    let key = ShapePlanKey::new(font, buffer.script(), buffer.direction())
+        .language(buffer.language())
+        .features(features);
+    let plan = if buffer.is_empty() || buffer.direction() == Direction::Invalid {
+        None
+    } else if let Some(i) = plans.iter().rposition(|plan| key.matches(plan)) {
+        Some(&plans[i])
+    } else {
+        if plans.len() == MAX_SHAPE_PLANS {
+            plans.remove(0);
+        }
+        plans.push(ShapePlan::new(
+            font,
+            buffer.direction(),
+            buffer.script(),
+            buffer.language(),
+            features,
+        ));
+        plans.last()
+    };
+    let options = ShapeOptions::new()
+        .plan(plan)
+        .features(features)
+        .point_size(Some((font_size_px * 72. / 96.) as f32));
+    shape(&shaper, &mut buffer, options).ok()?;
+    if !buffer.allocation_successful() {
+        return None;
+    }
+    Some((buffer, font_size_px / f64::from(scale)))
+}
+
 fn measure_run(
-    font_ref: &FontRef,
-    shaper_data: &ShaperData,
-    instance: Option<&ShaperInstance>,
+    plans: &mut Vec<ShapePlan>,
+    font: &Font,
     text: &str,
     font_size_px: f64,
     features: &[Feature],
     lang: &str,
     dir: &str,
-) -> Measurement {
-    let shaper = shaper_data.shaper(font_ref).instance(instance).build();
-    let upem = shaper.units_per_em() as f64;
-    if upem == 0.0 {
-        return Measurement {
-            advance: 0.0,
-            missing: true,
-        };
+    tex: bool,
+) -> Option<Measurement> {
+    let mut measured = Measurement {
+        advance: 0.,
+        missing: false,
+    };
+    let mut add = |run: &str| {
+        let (output, pixels) = shape_run(
+            plans,
+            font,
+            shape_buffer(run, lang, dir),
+            font_size_px,
+            features,
+            tex,
+        )?;
+        let advance: i64 = output
+            .glyph_positions()
+            .iter()
+            .map(|p| i64::from(p.x_advance))
+            .sum();
+        measured.advance += advance as f64 * pixels;
+        measured.missing |= output.glyph_infos().iter().any(|info| info.glyph_id == 0);
+        Some(())
+    };
+
+    // HarfRust infers one script per buffer. A Latin prefix must not select
+    // the generic shaper for a later Indic cluster on the same line. Keep
+    // neutral characters with their neighbors and preserve grapheme clusters.
+    let mut start = 0;
+    if !text.is_ascii() {
+        let mut previous = None;
+        let boundaries = icu_segmenter::GraphemeClusterSegmenter::new().segment_str(text);
+        let mut offset = 0;
+        for end in boundaries.skip(1) {
+            let script = text[offset..end]
+                .chars()
+                .map(|c| unicode::script(c as u32))
+                .find(|s| !matches!(*s, Script::COMMON | Script::INHERITED | Script::UNKNOWN));
+            if let Some(current) = script {
+                if previous.is_some_and(|last| last != current) {
+                    add(&text[start..offset])?;
+                    start = offset;
+                }
+                previous = Some(current);
+            }
+            offset = end;
+        }
     }
-    let buffer = shape_buffer(text, lang, dir);
-    let output = shaper.shape(buffer, features);
-    let advance: i64 = output
-        .glyph_positions()
-        .iter()
-        .map(|p| i64::from(p.x_advance))
-        .sum();
-    Measurement {
-        advance: advance as f64 * font_size_px / upem,
-        missing: output.glyph_infos().iter().any(|info| info.glyph_id == 0),
-    }
+    add(&text[start..])?;
+    Some(measured)
 }
 
 // Cache hits borrow the text directly. Avoid formatting five floats and
 // allocating a composite string for every word on every resize.
-type ShapeStyle = ([u64; 5], bool);
+type ShapeStyle = ([u64; 5], bool, bool, Direction);
+// Most consecutive runs use the same style. Resolve its index once per
+// change instead of hashing the language and every axis for every word.
+#[derive(Default)]
+struct Measurements {
+    styles: HashMap<String, HashMap<ShapeStyle, usize>>,
+    groups: Vec<HashMap<String, Measurement>>,
+    last: Option<(String, ShapeStyle, usize)>,
+}
+
+impl Measurements {
+    fn group(&mut self, lang: &str, style: ShapeStyle) -> Option<usize> {
+        match &self.last {
+            Some((key, props, i)) if key == lang && *props == style => Some(*i),
+            _ => {
+                let i = *self.styles.get(lang)?.get(&style)?;
+                let mut key = self.last.take().map(|entry| entry.0).unwrap_or_default();
+                lang.clone_into(&mut key);
+                self.last = Some((key, style, i));
+                Some(i)
+            }
+        }
+    }
+
+    fn get(&mut self, lang: &str, style: ShapeStyle, text: &str) -> Option<Measurement> {
+        let index = self.group(lang, style)?;
+        self.groups[index].get(text).copied()
+    }
+
+    fn insert(&mut self, lang: &str, style: ShapeStyle, text: &str, value: Measurement) {
+        let index = self.group(lang, style).unwrap_or_else(|| {
+            let i = self.groups.len();
+            self.groups.push(HashMap::new());
+            self.styles
+                .entry(lang.to_owned())
+                .or_default()
+                .insert(style, i);
+            i
+        });
+        self.groups[index].insert(text.to_owned(), value);
+    }
+}
+
 #[derive(Default)]
 struct ShapeCache {
-    runs: HashMap<ShapeStyle, HashMap<String, Measurement>>,
-    lang: String,
-    dir: String,
+    // Keep two bounded batches so a long paragraph cannot evict every hot
+    // measurement at once. Language changes are ordinary cache lookups.
+    runs: Measurements,
+    previous: Measurements,
     count: usize,
+    plans: Vec<ShapePlan>,
+    instances: Vec<([u64; 4], Font)>,
+}
+
+impl ShapeCache {
+    // Font clones share the upstream location-specific metrics and scalars.
+    // A small working set covers body styles and the Hz endpoints, without
+    // retaining an instance for every line width seen during a resize.
+    fn instance(&mut self, font: &Font, weight: f64, opsz: f64, ital: f64, wdth: f64) -> Font {
+        let key = [weight, opsz, ital, wdth].map(f64::to_bits);
+        if let Some(i) = self.instances.iter().rposition(|(axes, _)| *axes == key) {
+            let last = self.instances.len() - 1;
+            self.instances.swap(i, last);
+            return self.instances[last].1.clone();
+        }
+        let instance = axis_instance(font, weight, opsz, ital, wdth);
+        if self.instances.len() == MAX_FONT_INSTANCES {
+            self.instances.remove(0);
+        }
+        self.instances.push((key, instance.clone()));
+        instance
+    }
 }
 
 fn is_breakable_space(c: char) -> bool {
@@ -339,15 +507,51 @@ fn split_trailing_breakable_space(s: &str) -> (&str, &str) {
     s.split_at(split)
 }
 
-fn is_hyphenation_candidate(s: &str) -> bool {
-    s.chars().count() > 5 && s.chars().all(char::is_alphabetic)
+// Dictionaries spell accented letters in composed form. Compose only for
+// lookup and project every break back to the original UTF-8 slices. Leave
+// uncomposable marks intact rather than guessing a boundary inside a cluster.
+fn dictionary_parts<'a>(text: &'a str, lang: &str) -> Vec<&'a str> {
+    let mark = |c: char| unicode::combining_class(c as u32) != 0;
+    if text.is_ascii() || !text.chars().any(mark) {
+        return alphabetic_parts(text, lang);
+    }
+    let mut lookup = String::with_capacity(text.len());
+    let mut ends = Vec::new();
+    for (i, c) in text.char_indices() {
+        if mark(c) {
+            let Some(letter) = lookup
+                .pop()
+                .and_then(|base| unicode::compose(base as u32, c as u32))
+                .and_then(char::from_u32)
+            else {
+                return vec![text];
+            };
+            lookup.push(letter);
+            ends.pop();
+        } else {
+            lookup.push(c);
+        }
+        ends.push(i + c.len_utf8());
+    }
+    let mut start = 0;
+    let mut index = 0;
+    alphabetic_parts(&lookup, lang)
+        .into_iter()
+        .map(|part| {
+            index += part.chars().count();
+            let end = ends[index - 1];
+            let original = &text[start..end];
+            start = end;
+            original
+        })
+        .collect()
 }
 
 // Preserve punctuation and its source offsets on the outer syllables.
 // An internal digit, punctuation mark or nonbreaking space disqualifies a word.
-fn dictionary_parts<'a>(text: &'a str, lang: &str) -> Vec<&'a str> {
+fn alphabetic_parts<'a>(text: &'a str, lang: &str) -> Vec<&'a str> {
     let word = text.trim_matches(|c: char| !c.is_alphabetic());
-    if !is_hyphenation_candidate(word) {
+    if word.is_empty() || !word.chars().all(char::is_alphabetic) {
         return vec![text];
     }
     let mut parts = hyphenate_word(word, lang);
@@ -371,16 +575,15 @@ fn space_factor(text: &str, tex: bool) -> f64 {
     }
 }
 
-fn line_break_units(text: &str, tex: bool) -> Vec<&str> {
+fn line_break_units(text: &str) -> Vec<&str> {
     let segmenter = LineSegmenter::new_auto(Default::default());
     let mut units = Vec::new();
     let mut prev = 0;
 
     for boundary in segmenter.segment_str(text).skip(1) {
-        // In TeX mode shape across authored syllable boundaries as
-        // well. Cost them with the same context as dictionary breaks.
-        if tex
-            && text[..boundary].ends_with('\u{00ad}')
+        // An unchosen soft hyphen must not interrupt shaping. Cost it
+        // with the same prefix context as a dictionary opportunity.
+        if text[..boundary].ends_with('\u{00ad}')
             && text[..boundary]
                 .chars()
                 .rev()
@@ -407,12 +610,12 @@ fn line_break_units(text: &str, tex: bool) -> Vec<&str> {
 }
 
 struct ShapeEnv<'a> {
-    font_ref: &'a FontRef<'a>,
-    shaper_data: &'a ShaperData,
+    font_ref: &'a Font,
     shape_cache: &'a mut ShapeCache,
     font_size_px: f64,
     features: &'a [Feature],
     liga: bool,
+    tex: bool,
     font_weight: f64,
     opsz: f64,
     ital: f64,
@@ -421,8 +624,42 @@ struct ShapeEnv<'a> {
 }
 
 impl ShapeEnv<'_> {
-    fn shape(&mut self, instance: Option<&ShaperInstance>, text: &str, wdth: f64) -> f64 {
+    fn shape(&mut self, instance: Option<&Font>, text: &str, wdth: f64) -> f64 {
         self.metrics(instance, text, wdth).advance
+    }
+
+    // A retained space can kern with either neighbor. Attribute both
+    // changes to the removable glue, never to the word on the next line.
+    // LuaTeX uses independent interword glue.
+    fn gap(
+        &mut self,
+        instance: Option<&Font>,
+        before: &str,
+        after: &str,
+        wdth: f64,
+    ) -> Measurement {
+        let mut space = self.metrics(instance, " ", wdth);
+        if self.tex {
+            return space;
+        }
+        let isolated = space.advance;
+        for (word, leading) in [(before, false), (after, true)] {
+            if word.is_empty() {
+                continue;
+            }
+            let pair = if leading {
+                format!(" {word}")
+            } else {
+                format!("{word} ")
+            };
+            let joined = self.metrics(instance, &pair, wdth);
+            let single = self.metrics(instance, word, wdth);
+            if !joined.missing && !single.missing {
+                space.advance += joined.advance - single.advance - isolated;
+            }
+        }
+        space.advance = space.advance.max(0.);
+        space
     }
 
     // Like luaotfload's HarfBuzz renderer, shape TeX discretionary
@@ -430,29 +667,37 @@ impl ShapeEnv<'_> {
     // needs the prefix reshaped with the visible hyphen.
     fn hyphen(
         &mut self,
-        instance: Option<&ShaperInstance>,
+        instance: Option<&Font>,
         prefix: &str,
         width: f64,
         wdth: f64,
         next: &str,
-        tex: bool,
     ) -> (Measurement, f64) {
-        let separate = tex && {
+        let separate = self.tex && {
             if next.is_empty() {
                 return (self.metrics(instance, "-", wdth), 0.);
             }
             let joined = format!("{prefix}{next}");
-            let buffer = shape_buffer(&joined, self.lang, self.dir);
-            let shaper = self
-                .shaper_data
-                .shaper(self.font_ref)
-                .instance(instance)
-                .build();
-            shaper
-                .shape(buffer, self.features)
-                .glyph_infos()
-                .iter()
-                .any(|g| g.cluster as usize == prefix.len() && !g.unsafe_to_break())
+            shape_run(
+                &mut self.shape_cache.plans,
+                instance.unwrap_or(self.font_ref),
+                shape_buffer(&joined, self.lang, self.dir),
+                self.font_size_px,
+                self.features,
+                self.tex,
+            )
+            .is_some_and(|(buffer, _)| {
+                let mut found = false;
+                for glyph in buffer.glyph_infos() {
+                    if glyph.cluster as usize == prefix.len() {
+                        if glyph.unsafe_to_break() {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+                found
+            })
         };
         if separate {
             (self.metrics(instance, "-", wdth), 0.)
@@ -469,7 +714,7 @@ impl ShapeEnv<'_> {
         }
     }
 
-    fn metrics(&mut self, instance: Option<&ShaperInstance>, text: &str, wdth: f64) -> Measurement {
+    fn metrics(&mut self, instance: Option<&Font>, text: &str, wdth: f64) -> Measurement {
         let style = (
             [
                 self.font_size_px,
@@ -480,37 +725,41 @@ impl ShapeEnv<'_> {
             ]
             .map(f64::to_bits),
             self.liga,
+            self.tex,
+            match self.dir {
+                "ltr" => Direction::LeftToRight,
+                "rtl" => Direction::RightToLeft,
+                _ => Direction::Invalid, // guess per segment
+            },
         );
         let cache = &mut self.shape_cache;
-        if cache.lang != self.lang || cache.dir != self.dir {
-            cache.runs.clear();
-            cache.count = 0;
-            self.lang.clone_into(&mut cache.lang);
-            self.dir.clone_into(&mut cache.dir);
+        for batch in [&mut cache.runs, &mut cache.previous] {
+            if let Some(m) = batch.get(self.lang, style, text) {
+                return m;
+            }
         }
-        if let Some(m) = cache.runs.get(&style).and_then(|runs| runs.get(text)) {
-            return *m;
-        }
-        let measured = measure_run(
-            self.font_ref,
-            self.shaper_data,
-            instance,
+        let Some(measured) = measure_run(
+            &mut cache.plans,
+            instance.unwrap_or(self.font_ref),
             text,
             self.font_size_px,
             self.features,
             self.lang,
             self.dir,
-        );
-        if text.len() <= MAX_CACHE_KEY_BYTES {
-            if cache.count >= MAX_SHAPE_CACHE_ENTRIES {
-                cache.runs.clear();
+            self.tex,
+        ) else {
+            // Never reuse a partial run as a successful cache hit.
+            return Measurement {
+                advance: 0.,
+                missing: true,
+            };
+        };
+        if text.len() <= MAX_CACHE_KEY_BYTES && self.lang.len() <= MAX_CACHE_KEY_BYTES {
+            if cache.count >= MAX_SHAPE_CACHE_ENTRIES / 2 {
+                cache.previous = std::mem::take(&mut cache.runs);
                 cache.count = 0;
             }
-            cache
-                .runs
-                .entry(style)
-                .or_default()
-                .insert(text.to_owned(), measured);
+            cache.runs.insert(self.lang, style, text, measured);
             cache.count += 1;
         }
         measured
@@ -537,8 +786,8 @@ fn push_widow_penalty(items: &mut Vec<Item>) {
 fn push_box(
     items: &mut Vec<Item>,
     env: &mut ShapeEnv,
-    hz_min_instance: Option<&ShaperInstance>,
-    hz_max_instance: Option<&ShaperInstance>,
+    hz_min_instance: Option<&Font>,
+    hz_max_instance: Option<&Font>,
     text: &str,
     width: f64,
     hz_enabled: bool,
@@ -572,27 +821,27 @@ fn push_box(
 fn push_text_boxes(
     items: &mut Vec<Item>,
     env: &mut ShapeEnv,
-    default_instance: Option<&ShaperInstance>,
-    hz_min_instance: Option<&ShaperInstance>,
-    hz_max_instance: Option<&ShaperInstance>,
+    default_instance: Option<&Font>,
+    hz_min_instance: Option<&Font>,
+    hz_max_instance: Option<&Font>,
     text: &str,
     hz_enabled: bool,
+    base_wdth: f64,
     hz_min: f64,
     hz_max: f64,
     hyphenate: bool,
     lang: &str,
-    tex: bool,
 ) {
-    let authored = tex && text.contains('\u{00ad}');
+    let authored = text.contains('\u{00ad}');
     let syllables = if authored {
         text.split('\u{00ad}').collect()
-    } else if hyphenate && (tex || is_hyphenation_candidate(text)) {
+    } else if hyphenate {
         dictionary_parts(text, lang)
     } else {
         Vec::new()
     };
     if syllables.len() <= 1 {
-        let width = env.shape(default_instance, text, 100.0);
+        let width = env.shape(default_instance, text, base_wdth);
         push_box(
             items,
             env,
@@ -608,9 +857,9 @@ fn push_text_boxes(
     }
 
     let full_width = if authored {
-        env.shape(default_instance, &syllables.concat(), 100.)
+        env.shape(default_instance, &syllables.concat(), base_wdth)
     } else {
-        env.shape(default_instance, text, 100.)
+        env.shape(default_instance, text, base_wdth)
     };
     let mut prev_prefix_width = 0.0;
     let mut prev_limits = (0.0, 0.0);
@@ -621,7 +870,7 @@ fn push_text_boxes(
         let prefix_width = if i == syllables.len() - 1 {
             full_width
         } else {
-            env.shape(default_instance, &prefix, 100.0)
+            env.shape(default_instance, &prefix, base_wdth)
         };
         let width = (prefix_width - prev_prefix_width).max(0.0);
         // Keep kerning and ligature context at all three widths. A sum of
@@ -643,9 +892,8 @@ fn push_text_boxes(
                 default_instance,
                 &prefix,
                 prefix_width,
-                100.,
-                if tex { syllables[i + 1] } else { "" },
-                tex,
+                base_wdth,
+                syllables[i + 1],
             );
             items.push(Item {
                 t: T_PEN,
@@ -666,7 +914,27 @@ fn push_text_boxes(
     }
 }
 
-fn axis_instance(font: &FontRef, weight: f64, opsz: f64, ital: f64, wdth: f64) -> ShaperInstance {
+// Resolve the actual starting location before estimating the available
+// compression and expansion. A static font has no width-axis capacity.
+fn width_settings(font: &Font, requested: f64, low: f64, high: f64) -> (f64, f64, f64) {
+    let Some(axis) = font.axes().get_by_tag(Tag::new(b"wdth")) else {
+        return (100., 0., 0.);
+    };
+    let (min, max) = (f64::from(axis.min_value()), f64::from(axis.max_value()));
+    if min > max {
+        return (100., 0., 0.);
+    }
+    let base = requested.clamp(min, max);
+    let limits = (low.max(min), high.min(max));
+    if low > 0. && high.is_finite() && limits.0 < limits.1 && (limits.0..=limits.1).contains(&base)
+    {
+        (base, limits.0, limits.1)
+    } else {
+        (base, 0., 0.)
+    }
+}
+
+fn axis_instance(font: &Font, weight: f64, opsz: f64, ital: f64, wdth: f64) -> Font {
     let mut axes = vec![
         (Tag::new(b"wght"), weight as f32),
         (Tag::new(b"wdth"), wdth as f32),
@@ -678,25 +946,34 @@ fn axis_instance(font: &FontRef, weight: f64, opsz: f64, ital: f64, wdth: f64) -
         axes.push((Tag::new(b"ital"), 1.0));
         axes.push((Tag::new(b"slnt"), -(ital as f32)));
     }
-    ShaperInstance::from_variations(font, axes)
+    font.instance_builder().variations(axes).build()
 }
 
-fn features(liga: bool) -> [Feature; 2] {
-    [
-        Feature::new(Tag::new(b"liga"), liga as u32, ..),
-        Feature::new(Tag::new(b"clig"), liga as u32, ..),
-    ]
+fn features(liga: bool) -> &'static [Feature] {
+    // Standard ligatures are already part of HarfRust's horizontal defaults.
+    // Leave the script shaper's feature selection intact unless opted out.
+    static DISABLED: std::sync::LazyLock<[Feature; 2]> = std::sync::LazyLock::new(|| {
+        [
+            Feature::new(Tag::new(b"liga"), 0, ..),
+            Feature::new(Tag::new(b"clig"), 0, ..),
+        ]
+    });
+    if liga {
+        &[]
+    } else {
+        &*DISABLED
+    }
 }
 
 fn build_items(
     text: &str,
     shape_cache: &mut ShapeCache,
-    shaper_data: &ShaperData,
-    font_ref: &FontRef,
+    font_ref: &Font,
     font_size_px: f64,
     font_weight: f64,
     opsz: f64,
     ital: f64,
+    base_wdth: f64,
     hz_min: f64,
     hz_max: f64,
     hyphenate: bool,
@@ -706,19 +983,18 @@ fn build_items(
     tex: bool,
 ) -> (Vec<Item>, f64) {
     let hz_enabled = hz_min > 0.0 && hz_max > 0.0;
-    let features = features(liga);
-    let instance = |width| axis_instance(font_ref, font_weight, opsz, ital, width);
-    let default_instance = Some(instance(100.0));
+    let mut instance = |width| shape_cache.instance(font_ref, font_weight, opsz, ital, width);
+    let default_instance = Some(instance(base_wdth));
     let hz_min_instance = hz_enabled.then(|| instance(hz_min));
     let hz_max_instance = hz_enabled.then(|| instance(hz_max));
 
     let mut env = ShapeEnv {
         font_ref,
-        shaper_data,
         shape_cache,
         font_size_px,
-        features: &features,
+        features: features(liga),
         liga,
+        tex,
         font_weight,
         opsz,
         ital,
@@ -726,11 +1002,11 @@ fn build_items(
         dir,
     };
 
-    let sp_w = env.shape(default_instance.as_ref(), " ", 100.0);
+    let sp_w = env.shape(default_instance.as_ref(), " ", base_wdth);
 
     let mut items: Vec<Item> = Vec::new();
 
-    let units = line_break_units(text, tex);
+    let units = line_break_units(text);
     let mut cursor = 0;
     for (i, unit) in units.iter().enumerate() {
         let (content, trailing_space) = split_trailing_breakable_space(unit);
@@ -747,11 +1023,11 @@ fn build_items(
                 hz_max_instance.as_ref(),
                 visible,
                 hz_enabled,
+                base_wdth,
                 hz_min,
                 hz_max,
-                hyphenate && !soft && !(tex && i > 0 && units[i - 1].ends_with('\u{00ad}')),
+                hyphenate && !soft && !(i > 0 && units[i - 1].ends_with('\u{00ad}')),
                 lang,
-                tex,
             );
         }
         let mut pos = cursor;
@@ -774,9 +1050,11 @@ fn build_items(
             if !tex && i == units.len() - 2 {
                 push_widow_penalty(&mut items);
             }
+            let next = split_trailing_breakable_space(units[i + 1]).0;
+            let gap = env.gap(default_instance.as_ref(), visible, next, base_wdth);
             items.push(Item {
                 t: T_GLUE,
-                w: sp_w,
+                w: gap.advance,
                 y: sp_w * 0.5 * space_factor(visible, tex),
                 z: sp_w * space_shrink(tex) / space_factor(visible, tex),
                 p: 0.0,
@@ -789,15 +1067,14 @@ fn build_items(
                 v: " ".to_string(),
             });
         } else if soft && !visible.is_empty() {
-            let advance = env.shape(default_instance.as_ref(), visible, 100.);
+            let advance = env.shape(default_instance.as_ref(), visible, base_wdth);
             let width = env
                 .hyphen(
                     default_instance.as_ref(),
                     visible,
                     advance,
-                    100.,
+                    base_wdth,
                     units[i + 1].trim_end(),
-                    tex,
                 )
                 .0
                 .advance;
@@ -1128,6 +1405,7 @@ fn build_lines_from_items(
     breaks: &[usize],
     space_width: f64,
     line_width: f64,
+    base_wdth: f64,
     hz_min: f64,
     hz_max: f64,
 ) -> Vec<LineOut> {
@@ -1139,7 +1417,7 @@ fn build_lines_from_items(
         let mut text = String::new();
         let mut segments: Vec<String> = Vec::new();
         let mut widths: Vec<f64> = Vec::new();
-        let mut gaps = 0;
+        let mut gap_width = 0.;
         let (mut stretch, mut shrink) = (0.0, 0.0);
         let (mut grow_axis, mut shrink_axis) = (0.0, 0.0);
         let mut join = false;
@@ -1161,7 +1439,7 @@ fn build_lines_from_items(
                 T_GLUE => {
                     if !text.is_empty() && !it.v.is_empty() {
                         text.push_str(&it.v);
-                        gaps += 1;
+                        gap_width += it.w;
                     }
                     stretch += it.y;
                     shrink += it.z;
@@ -1195,16 +1473,16 @@ fn build_lines_from_items(
         };
 
         let box_w = widths.iter().sum::<f64>();
-        let natural_width = box_w + gaps as f64 * space_width;
+        let natural_width = box_w + gap_width;
         // Allocate adjustment proportionally to measured glue and axis
         // capacities. Fonts can have very different wdth response curves.
         let slack = line_width - natural_width;
         let wdth = if slack < 0.0 && shrink_axis > 0.0 {
-            100.0 - (100.0 - hz_min) * (-slack / (shrink_axis + shrink)).min(1.0)
+            base_wdth - (base_wdth - hz_min) * (-slack / (shrink_axis + shrink)).min(1.0)
         } else if !last && slack > 0.0 && grow_axis > 0.0 {
-            100.0 + (hz_max - 100.0) * (slack / (grow_axis + stretch)).min(1.0)
+            base_wdth + (hz_max - base_wdth) * (slack / (grow_axis + stretch)).min(1.0)
         } else {
-            100.0
+            base_wdth
         };
         lines.push(LineOut {
             words: text.split_whitespace().map(str::to_string).collect(),
@@ -1232,7 +1510,7 @@ fn build_lines_from_items(
 /// One WASM call replaces measure -> tokenise -> break -> build.
 #[wasm_bindgen]
 pub fn layout_paragraph(
-    font_data: &[u8],
+    font_data: Vec<u8>,
     font_size_px: f64,
     text: &str,
     line_width: f64,
@@ -1248,11 +1526,11 @@ pub fn layout_paragraph(
     opsz: f64,
     ital: f64,
     tex: bool,
+    font_stretch: Option<f64>,
 ) -> JsValue {
     let mut shape_cache = ShapeCache::default();
     layout_paragraph_impl(
-        font_data,
-        None,
+        Font::new(font_data, 0).as_ref(),
         &mut shape_cache,
         font_size_px,
         text,
@@ -1269,6 +1547,7 @@ pub fn layout_paragraph(
         opsz,
         ital,
         tex,
+        font_stretch,
     )
 }
 
@@ -1290,6 +1569,7 @@ pub fn layout_paragraph_for_font(
     opsz: f64,
     ital: f64,
     tex: bool,
+    font_stretch: Option<f64>,
 ) -> JsValue {
     FONT_REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
@@ -1297,8 +1577,7 @@ pub fn layout_paragraph_for_font(
             return serde_wasm_bindgen::to_value(&Vec::<LineOut>::new()).unwrap();
         };
         layout_paragraph_impl(
-            &entry.data,
-            entry.shaper.as_ref(),
+            entry.font.as_ref(),
             &mut entry.shape_cache,
             font_size_px,
             text,
@@ -1315,13 +1594,13 @@ pub fn layout_paragraph_for_font(
             opsz,
             ital,
             tex,
+            font_stretch,
         )
     })
 }
 
 fn layout_paragraph_impl(
-    font_data: &[u8],
-    cached_shaper: Option<&ShaperData>,
+    font: Option<&Font>,
     shape_cache: &mut ShapeCache,
     font_size_px: f64,
     text: &str,
@@ -1338,19 +1617,11 @@ fn layout_paragraph_impl(
     opsz: f64,
     ital: f64,
     tex: bool,
+    font_stretch: Option<f64>,
 ) -> JsValue {
     let _ = writing_mode;
-    let font_ref = match FontRef::new(font_data) {
-        Ok(f) => f,
-        Err(_) => return serde_wasm_bindgen::to_value(&Vec::<LineOut>::new()).unwrap(),
-    };
-    let local;
-    let shaper_data = match cached_shaper {
-        Some(data) => data,
-        None => {
-            local = ShaperData::new(&font_ref);
-            &local
-        }
+    let Some(font_ref) = font else {
+        return serde_wasm_bindgen::to_value(&Vec::<LineOut>::new()).unwrap();
     };
     let mut lines = Vec::new();
     if !(line_width > 0.0
@@ -1361,20 +1632,17 @@ fn layout_paragraph_impl(
     {
         return serde_wasm_bindgen::to_value(&Vec::<LineOut>::new()).unwrap();
     }
-    let (hz_min, hz_max) =
-        if hz_min > 0.0 && hz_min <= 100.0 && hz_max >= 100.0 && hz_max.is_finite() {
-            (hz_min, hz_max)
-        } else {
-            (0.0, 0.0)
-        };
-    let features = features(liga);
+    let requested = font_stretch
+        .filter(|value| value.is_finite() && *value > 0.)
+        .unwrap_or(100.);
+    let (base_wdth, hz_min, hz_max) = width_settings(font_ref, requested, hz_min, hz_max);
     let mut env = ShapeEnv {
-        font_ref: &font_ref,
-        shaper_data,
+        font_ref,
         shape_cache,
         font_size_px,
-        features: &features,
+        features: features(liga),
         liga,
+        tex,
         font_weight,
         opsz,
         ital,
@@ -1400,12 +1668,12 @@ fn layout_paragraph_impl(
         let (items, space_width) = build_items(
             part,
             env.shape_cache,
-            shaper_data,
-            &font_ref,
+            font_ref,
             font_size_px,
             font_weight,
             opsz,
             ital,
+            base_wdth,
             hz_min,
             hz_max,
             hyphenate,
@@ -1420,8 +1688,15 @@ fn layout_paragraph_impl(
         if emergency {
             breaks = search(line_width * 0.5).0;
         }
-        let mut part_lines =
-            build_lines_from_items(&items, &breaks, space_width, line_width, hz_min, hz_max);
+        let mut part_lines = build_lines_from_items(
+            &items,
+            &breaks,
+            space_width,
+            line_width,
+            base_wdth,
+            hz_min,
+            hz_max,
+        );
         if part_lines.is_empty() && (split.is_some() || offset != 0) {
             part_lines.push(LineOut {
                 natural_width: 0.0,
@@ -1434,7 +1709,7 @@ fn layout_paragraph_impl(
                 widths: vec![],
                 space_width,
                 box_w: 0.0,
-                wdth: 100.0,
+                wdth: base_wdth,
                 last: true,
                 break_kind: "end",
                 source_start: 0,
@@ -1471,7 +1746,7 @@ fn finish_line(line: &mut LineOut, env: &mut ShapeEnv, target: f64, hz_min: f64,
     let gaps = line.text.matches([' ', '\u{00a0}']).count() as f64;
     let (font, weight, opsz, ital) = (env.font_ref, env.font_weight, env.opsz, env.ital);
     let measure = |env: &mut ShapeEnv, wdth| {
-        let instance = axis_instance(font, weight, opsz, ital, wdth);
+        let instance = env.shape_cache.instance(font, weight, opsz, ital, wdth);
         let natural = env.metrics(Some(&instance), &line.text, wdth);
         let space = env.shape(Some(&instance), " ", wdth);
         (natural.advance, space, instance, natural.missing)
@@ -1521,7 +1796,7 @@ fn finish_line(line: &mut LineOut, env: &mut ShapeEnv, target: f64, hz_min: f64,
 /// Pass a value != 100.0 to measure at a different width (e.g. 85.0 for compressed).
 #[wasm_bindgen]
 pub fn measure_word_width(
-    font_data: &[u8],
+    font_data: Vec<u8>,
     font_size_px: f64,
     text: &str,
     liga: bool,
@@ -1530,19 +1805,16 @@ pub fn measure_word_width(
     ital: f64,
     wdth: f64,
 ) -> f64 {
-    let font_ref = match FontRef::new(font_data) {
-        Ok(f) => f,
-        Err(_) => return 0.0,
+    let Some(font_ref) = Font::new(font_data, 0) else {
+        return 0.0;
     };
-    let shaper_data = ShaperData::new(&font_ref);
     let instance = axis_instance(&font_ref, font_weight, opsz, ital, wdth);
     shape_word_advance_uncached(
         &font_ref,
-        &shaper_data,
         Some(&instance),
         text,
         font_size_px,
-        &features(liga),
+        features(liga),
         "und",
         "auto",
     )
@@ -1588,72 +1860,162 @@ mod tests {
     // ── shape_word_advance ───────────────────────────────────────────────
 
     #[test]
+    fn registered_font_reuses_compatible_plans_and_keeps_languages_separate() {
+        let font = Font::new(
+            include_bytes!("../../fonts/RobotoFlex-VariableFont.ttf").to_vec(),
+            0,
+        )
+        .unwrap();
+        let mut cache = ShapeCache::default();
+        let probe =
+            |cache: &mut ShapeCache, lang: &str, dir: &str, liga, tex, weight, text: &str| {
+                let instance = cache.instance(&font, weight, 17., 0., 100.);
+                let mut env = ShapeEnv {
+                    font_ref: &font,
+                    shape_cache: cache,
+                    font_size_px: 17.,
+                    features: features(liga),
+                    liga,
+                    tex,
+                    font_weight: weight,
+                    opsz: 17.,
+                    ital: 0.,
+                    lang,
+                    dir,
+                };
+                env.metrics(Some(&instance), text, 100.).advance
+            };
+        let a = probe(&mut cache, "en", "ltr", true, false, 550., "office");
+        probe(&mut cache, "en", "ltr", true, false, 550., "other");
+        assert_eq!(
+            (cache.count, cache.plans.len(), cache.instances.len()),
+            (2, 1, 1)
+        );
+        for (lang, dir, liga, tex, weight) in [
+            ("de", "ltr", true, false, 550.),
+            ("en", "rtl", true, false, 550.),
+            ("en", "ltr", false, false, 550.),
+            ("en", "ltr", true, true, 550.),
+            ("en", "ltr", true, false, 710.),
+        ] {
+            let fresh = probe(
+                &mut ShapeCache::default(),
+                lang,
+                dir,
+                liga,
+                tex,
+                weight,
+                "office",
+            );
+            assert_eq!(
+                probe(&mut cache, lang, dir, liga, tex, weight, "office"),
+                fresh
+            );
+        }
+        assert_eq!(
+            probe(&mut cache, "en", "ltr", true, false, 550., "office"),
+            a
+        );
+        assert_eq!(cache.count, 7);
+        assert_eq!(cache.instances.len(), 2);
+        assert!(cache.plans.len() >= 4);
+        for n in 0..25 {
+            probe(
+                &mut cache,
+                &format!("en-x-{n}"),
+                "ltr",
+                true,
+                false,
+                400. + n as f64,
+                "probe",
+            );
+        }
+        assert!(
+            cache.plans.len() <= MAX_SHAPE_PLANS && cache.instances.len() <= MAX_FONT_INSTANCES
+        );
+        cache.count = MAX_SHAPE_CACHE_ENTRIES / 2;
+        probe(&mut cache, "en", "ltr", true, false, 550., "rollover");
+        assert_eq!(
+            probe(&mut cache, "en", "ltr", true, false, 550., "office"),
+            a
+        );
+        assert_eq!(cache.count, 1, "reuse the previous batch after rollover");
+    }
+
+    #[test]
+    fn incomplete_buffers_do_not_yield_measurements() {
+        let font = Font::new(TEST_FONT.to_vec(), 0).unwrap();
+        let mut buffer = shape_buffer("partial", "en", "auto");
+        // Exceed HarfRust's limit without allocating a large buffer.
+        assert!(!buffer.reserve(usize::MAX));
+        assert!(shape_run(&mut Vec::new(), &font, buffer, 16., features(true), false).is_none());
+    }
+
+    #[test]
+    fn soft_hyphen_preserves_unbroken_ligature_and_continuation() {
+        let font = Font::new(
+            include_bytes!("../../fonts/EBGaramond[wght].ttf").to_vec(),
+            0,
+        )
+        .unwrap();
+        let width =
+            |text| shape_word_advance_uncached(&font, None, text, 18., features(true), "en", "ltr");
+        let (items, _) = build_items(
+            "of\u{ad}fice",
+            &mut ShapeCache::default(),
+            &font,
+            18.,
+            400.,
+            0.,
+            0.,
+            100.,
+            0.,
+            0.,
+            false,
+            "en",
+            "ltr",
+            true,
+            false,
+        );
+        let (first, mark, second) = (&items[0], &items[1], &items[2]);
+        assert_eq!((mark.f, mark.source_end), (2, 3));
+        assert!(mark.post_break.abs() > 0.001);
+        assert!((first.w + second.w - width("office")).abs() < 1e-6);
+        assert!((first.w + mark.w - width("of-")).abs() < 1e-6);
+        assert!((second.w + mark.post_break - width("fice")).abs() < 1e-6);
+    }
+
+    #[test]
     fn shape_word_returns_nonzero_for_valid_font() {
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let liga_tag = Tag::new(b"liga");
         let features = [Feature::new(liga_tag, 1, ..)];
 
-        let w = shape_word_advance_uncached(
-            &font_ref,
-            &shaper_data,
-            None,
-            "Hello",
-            16.0,
-            &features,
-            "en",
-            "auto",
-        );
+        let w =
+            shape_word_advance_uncached(&font_ref, None, "Hello", 16.0, &features, "en", "auto");
         assert!(w > 0.0, "Expected positive width, got {w}");
     }
 
     #[test]
     fn shape_word_returns_zero_for_empty_text() {
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let liga_tag = Tag::new(b"liga");
         let features = [Feature::new(liga_tag, 1, ..)];
 
-        let w = shape_word_advance_uncached(
-            &font_ref,
-            &shaper_data,
-            None,
-            "",
-            16.0,
-            &features,
-            "en",
-            "auto",
-        );
+        let w = shape_word_advance_uncached(&font_ref, None, "", 16.0, &features, "en", "auto");
         assert_eq!(w, 0.0);
     }
 
     #[test]
     fn shape_word_scales_with_font_size() {
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let liga_tag = Tag::new(b"liga");
         let features = [Feature::new(liga_tag, 1, ..)];
 
-        let w16 = shape_word_advance_uncached(
-            &font_ref,
-            &shaper_data,
-            None,
-            "test",
-            16.0,
-            &features,
-            "en",
-            "auto",
-        );
-        let w32 = shape_word_advance_uncached(
-            &font_ref,
-            &shaper_data,
-            None,
-            "test",
-            32.0,
-            &features,
-            "en",
-            "auto",
-        );
+        let w16 =
+            shape_word_advance_uncached(&font_ref, None, "test", 16.0, &features, "en", "auto");
+        let w32 =
+            shape_word_advance_uncached(&font_ref, None, "test", 32.0, &features, "en", "auto");
         let ratio = w32 / w16;
         assert!(
             (ratio - 2.0).abs() < 0.01,
@@ -1663,28 +2025,19 @@ mod tests {
 
     #[test]
     fn shape_word_returns_zero_for_invalid_font() {
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
-        let liga_tag = Tag::new(b"liga");
-        let features = [Feature::new(liga_tag, 1, ..)];
-
-        let bad_font = FontRef::new(b"not a font");
-        let w = bad_font
-            .ok()
-            .map(|bad_ref| {
-                shape_word_advance_uncached(
-                    &bad_ref,
-                    &shaper_data,
-                    None,
-                    "Hello",
-                    16.0,
-                    &features,
-                    "en",
-                    "auto",
-                )
-            })
-            .unwrap_or(0.0);
-        assert_eq!(w, 0.0);
+        assert_eq!(
+            measure_word_width(
+                b"not a font".to_vec(),
+                16.0,
+                "Hello",
+                true,
+                400.,
+                0.,
+                0.,
+                100.
+            ),
+            0.
+        );
     }
 
     // ── build_items ──────────────────────────────────────────────────────
@@ -1705,19 +2058,18 @@ mod tests {
 
     fn make_items(words: &[&str], hyphenate: bool) -> (Vec<Item>, f64) {
         load_test_tries();
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let text = words.join(" ");
         let mut shape_cache = ShapeCache::default();
         build_items(
             &text,
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             hyphenate,
@@ -1804,20 +2156,19 @@ mod tests {
     #[test]
     fn build_items_hz_produces_nonzero_stretch() {
         load_test_tries();
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         // DM Mono is not a variable-width font, so hz values will be 0.
         // This tests the code path; real Hz fonts would produce non-zero values.
         let mut shape_cache = ShapeCache::default();
         let (items, _) = build_items(
             "Hello world",
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             90.0,
             110.0,
             false,
@@ -1834,7 +2185,7 @@ mod tests {
     #[test]
     fn line_break_units_preserve_unicode_text() {
         let text = "Hello, 世界 👨‍👩‍👧‍👦 test";
-        let units = line_break_units(text, false);
+        let units = line_break_units(text);
         assert!(!units.is_empty());
         assert!(units.iter().all(|unit| !unit.is_empty()));
         assert_eq!(units.concat(), text);
@@ -1843,18 +2194,17 @@ mod tests {
     #[test]
     fn build_items_does_not_break_non_breaking_space() {
         load_test_tries();
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let mut shape_cache = ShapeCache::default();
         let (items, _) = build_items(
             "Hello\u{00A0}world test",
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             false,
@@ -1876,19 +2226,18 @@ mod tests {
 
     fn make_break_items(words: &[&str], _line_width: f64) -> (Vec<Item>, f64) {
         load_test_tries();
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let text = words.join(" ");
         let mut shape_cache = ShapeCache::default();
         build_items(
             &text,
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             false,
@@ -2103,7 +2452,7 @@ mod tests {
         let words: Vec<&str> = "one two three four five six".split_whitespace().collect();
         let (items, sp_w) = make_break_items(&words, 120.0);
         let (breaks, _) = kp_break_internal(&items, 120.0, 0.0, 0.0, 0.0);
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 120.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 120.0, 100., 0.0, 0.0);
 
         assert!(!lines.is_empty(), "Should produce at least one line");
 
@@ -2139,7 +2488,7 @@ mod tests {
     fn build_lines_space_width_propagated() {
         let (items, sp_w) = make_break_items(&["hello", "world"], 500.0);
         let (breaks, _) = kp_break_internal(&items, 500.0, 0.0, 0.0, 0.0);
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 500.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 500.0, 100., 0.0, 0.0);
 
         for line in &lines {
             assert_eq!(line.space_width, sp_w, "space_width should match");
@@ -2153,7 +2502,7 @@ mod tests {
             .collect();
         let (items, sp_w) = make_break_items(&words, 120.0);
         let (breaks, _) = kp_break_internal(&items, 120.0, 0.0, 0.0, 0.0);
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 120.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 120.0, 100., 0.0, 0.0);
 
         for line in &lines {
             assert_eq!(line.wdth, 100.0, "wdth should be 100.0 without Hz");
@@ -2167,19 +2516,18 @@ mod tests {
         load_test_tries();
         let text = "The problem of breaking a paragraph into lines of approximately equal length has been important since the invention of movable type in the fifteenth century";
         let words: Vec<&str> = text.split_whitespace().collect();
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             false,
@@ -2192,7 +2540,7 @@ mod tests {
         let (breaks, had_emergency) = kp_break_internal(&items, 300.0, 2000.0, 0.0, 0.0);
         assert!(!had_emergency, "Should not need emergency breaks at 300px");
 
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 300.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 300.0, 100., 0.0, 0.0);
         assert!(
             lines.len() >= 2,
             "Should produce multiple lines, got {}",
@@ -2221,19 +2569,18 @@ mod tests {
     fn end_to_end_with_hyphenation() {
         load_test_tries();
         let text = "Extraordinary accomplishments require extraordinary dedication";
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             true,
@@ -2244,7 +2591,7 @@ mod tests {
         );
 
         let (breaks, _) = kp_break_internal(&items, 200.0, 0.0, 0.0, 0.0);
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 200.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 200.0, 100., 0.0, 0.0);
         assert!(!lines.is_empty());
 
         // Check if any line ends with a hyphen (hyphenation was used)
@@ -2260,19 +2607,18 @@ mod tests {
     fn end_to_end_cjk_text_preserves_original_text_without_spaces() {
         load_test_tries();
         let text = "漢字仮名交じり文漢字仮名交じり文";
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             false,
@@ -2283,7 +2629,7 @@ mod tests {
         );
 
         let (breaks, _) = kp_break_internal(&items, 80.0, 0.0, 0.0, 0.0);
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 80.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 80.0, 100., 0.0, 0.0);
         let reconstructed = lines
             .iter()
             .map(|line| line.text.as_str())
@@ -2315,7 +2661,7 @@ mod tests {
             "Oversized words should trigger emergency breaks"
         );
 
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 160.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 160.0, 100., 0.0, 0.0);
 
         // No line should contain both oversized words
         for line in &lines {
@@ -2351,19 +2697,18 @@ mod tests {
     fn end_to_end_emergency_retry() {
         load_test_tries();
         let text = "Incomprehensibilities characterize antidisestablishmentarianism";
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             text,
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             false,
@@ -2378,13 +2723,13 @@ mod tests {
         if had_emergency {
             // Retry with extra stretch (mimics layout_paragraph logic)
             let (breaks2, _) = kp_break_internal(&items, 50.0, 0.0, 25.0, 0.0);
-            let lines = build_lines_from_items(&items, &breaks2, sp_w, 50.0, 0.0, 0.0);
+            let lines = build_lines_from_items(&items, &breaks2, sp_w, 50.0, 100., 0.0, 0.0);
             assert!(
                 !lines.is_empty(),
                 "Emergency retry should still produce lines"
             );
         } else {
-            let lines = build_lines_from_items(&items, &breaks1, sp_w, 50.0, 0.0, 0.0);
+            let lines = build_lines_from_items(&items, &breaks1, sp_w, 50.0, 100., 0.0, 0.0);
             assert!(!lines.is_empty());
         }
     }
@@ -2392,19 +2737,18 @@ mod tests {
     #[test]
     fn empty_input_produces_no_lines() {
         load_test_tries();
-        let font_ref = FontRef::new(TEST_FONT).unwrap();
-        let shaper_data = ShaperData::new(&font_ref);
+        let font_ref = Font::new(TEST_FONT.to_vec(), 0).unwrap();
         let mut shape_cache = ShapeCache::default();
 
         let (items, sp_w) = build_items(
             "",
             &mut shape_cache,
-            &shaper_data,
             &font_ref,
             16.0,
             400.0,
             16.0,
             0.0,
+            100.,
             0.0,
             0.0,
             false,
@@ -2417,7 +2761,7 @@ mod tests {
         // Only final glue + forced penalty
         assert_eq!(items.len(), 2);
         let (breaks, _) = kp_break_internal(&items, 300.0, 0.0, 0.0, 0.0);
-        let lines = build_lines_from_items(&items, &breaks, sp_w, 300.0, 0.0, 0.0);
+        let lines = build_lines_from_items(&items, &breaks, sp_w, 300.0, 100., 0.0, 0.0);
         assert!(lines.is_empty(), "Empty input should produce no lines");
     }
 

@@ -1,8 +1,8 @@
 //! Dynamic hyphenation using runtime-loaded trie data.
 //!
-//! This is a fork of [hypher](https://github.com/typst/hypher) that loads
+//! This is a fork of [hypher 0.1.8](https://github.com/typst/hypher) that loads
 //! trie data at runtime instead of embedding it via `include_bytes!()`.
-//! The algorithm is identical — only the data source changes.
+//! The runtime loader can validate the trie before it is installed.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -61,7 +61,7 @@ pub fn hyphenate<'a>(
                 state = next;
                 for (offset, level) in state.levels() {
                     let split = start + offset;
-                    if split >= min_idx && split <= max_idx {
+                    if split >= min_idx && split <= max_idx && word.is_char_boundary(split - 1) {
                         let slot = &mut levels_mut[split - 2];
                         *slot = (*slot).max(level);
                     }
@@ -73,7 +73,11 @@ pub fn hyphenate<'a>(
     }
 
     // Break into segments at odd levels.
-    Syllables { word, cursor: 0, levels }
+    Syllables {
+        word,
+        cursor: 0,
+        levels,
+    }
 }
 
 /// Return the default (left_min, right_min) bounds for a language code.
@@ -83,6 +87,8 @@ pub fn default_bounds(lang_code: &str) -> (usize, usize) {
     match lang_code {
         "af" => (1, 2),
         "sq" => (2, 2),
+        "as" | "bn" | "gl" | "gu" | "hi" | "kn" | "ml" | "mr" | "or" | "pa" | "sa" | "ta"
+        | "te" => (2, 2),
         "be" => (2, 2),
         "bg" => (2, 2),
         "ca" => (2, 2),
@@ -148,9 +154,18 @@ fn char_to_byte_bounds(word: &str, left_min: usize, right_min: usize) -> (usize,
     let left_min = left_min.max(1);
     let right_min = right_min.max(1);
 
-    let min_idx = 1 + word.chars().take(left_min).map(char::len_utf8).sum::<usize>();
+    let min_idx = 1 + word
+        .chars()
+        .take(left_min)
+        .map(char::len_utf8)
+        .sum::<usize>();
     let max_idx = 1 + word.len()
-        - word.chars().rev().take(right_min).map(char::len_utf8).sum::<usize>();
+        - word
+            .chars()
+            .rev()
+            .take(right_min)
+            .map(char::len_utf8)
+            .sum::<usize>();
 
     (min_idx, max_idx)
 }
@@ -178,7 +193,11 @@ impl Syllables<'_> {
     }
 
     fn splits(&self) -> usize {
-        self.levels.as_slice().iter().filter(|&lvl| lvl % 2 == 1).count()
+        self.levels
+            .as_slice()
+            .iter()
+            .filter(|&lvl| lvl % 2 == 1)
+            .count()
     }
 }
 
@@ -194,7 +213,11 @@ impl<'a> Iterator for Syllables<'a> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = if self.word.is_empty() { 0 } else { 1 + self.splits() };
+        let len = if self.word.is_empty() {
+            0
+        } else {
+            1 + self.splits()
+        };
         (len, Some(len))
     }
 }
@@ -301,43 +324,52 @@ impl<'a> State<'a> {
     }
 
     fn at(data: &'a [u8], addr: usize) -> Self {
-        let node = &data[addr..];
-        let mut pos = 0;
+        Self::read(data, addr).expect("invalid hyphenation trie")
+    }
 
-        let has_levels = node[pos] >> 7 != 0;
-        let stride = usize::from((node[pos] >> 5) & 3);
-        let mut count = usize::from(node[pos] & 31);
-        pos += 1;
-
+    fn read(data: &'a [u8], addr: usize) -> Option<Self> {
+        let node = data.get(addr..)?;
+        let header = *node.first()?;
+        let stride = usize::from((header >> 5) & 3);
+        let mut count = usize::from(header & 31);
+        let mut pos = 1;
         if count == 31 {
-            count = usize::from(node[pos]);
+            count = usize::from(*node.get(pos)?);
             pos += 1;
         }
-
+        if count != 0 && stride == 0 {
+            return None;
+        }
         let mut levels: &[u8] = &[];
-        if has_levels {
-            let offset_hi = usize::from(node[pos]) << 4;
-            let offset_lo = usize::from(node[pos + 1]) >> 4;
-            let offset = offset_hi | offset_lo;
-            let len = usize::from(node[pos + 1] & 15);
-            levels = &data[offset..offset + len];
+        if header >> 7 != 0 {
+            let packed = u16::from_be_bytes(node.get(pos..pos + 2)?.try_into().ok()?);
+            let offset = usize::from(packed >> 4);
+            let len = usize::from(packed & 15);
+            levels = data.get(offset..offset + len)?;
             pos += 2;
         }
-
-        let trans = &node[pos..pos + count];
+        let trans = node.get(pos..pos + count)?;
         pos += count;
+        let targets = node.get(pos..pos + stride * count)?;
+        Some(Self {
+            data,
+            addr,
+            stride,
+            levels,
+            trans,
+            targets,
+        })
+    }
 
-        let targets = &node[pos..pos + stride * count];
-        Self { data, addr, stride, levels, trans, targets }
+    fn target(self, idx: usize) -> Option<usize> {
+        let offset = self.stride * idx;
+        let delta = from_be_bytes(&self.targets[offset..offset + self.stride]);
+        self.addr.checked_add_signed(delta)
     }
 
     fn transition(self, b: u8) -> Option<Self> {
-        self.trans.iter().position(|&x| x == b).map(|idx| {
-            let offset = self.stride * idx;
-            let delta = from_be_bytes(&self.targets[offset..offset + self.stride]);
-            let next = (self.addr as isize + delta) as usize;
-            Self::at(self.data, next)
-        })
+        let idx = self.trans.iter().position(|&x| x == b)?;
+        Self::read(self.data, self.target(idx)?)
     }
 
     fn levels(self) -> impl Iterator<Item = (usize, u8)> + 'a {
@@ -349,6 +381,40 @@ impl<'a> State<'a> {
             (offset, level)
         })
     }
+}
+
+/// Check every reachable node before replacing a working dictionary.
+/// Nodes may share suffixes. Visit each address once without recursion.
+#[cfg(any(feature = "alloc", test))]
+pub fn valid_trie(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<4>() else {
+        return false;
+    };
+    let root = u32::from_be_bytes(*header) as usize;
+    let mut pending = alloc::vec![root];
+    let mut seen = alloc::vec![false; data.len()];
+    while let Some(addr) = pending.pop() {
+        if addr < 4 || addr >= data.len() {
+            return false;
+        }
+        if seen[addr] {
+            continue;
+        }
+        seen[addr] = true;
+        let Some(state) = State::read(data, addr) else {
+            return false;
+        };
+        if addr == root && state.trans.is_empty() {
+            return false;
+        }
+        for i in 0..state.trans.len() {
+            let Some(next) = state.target(i) else {
+                return false;
+            };
+            pending.push(next);
+        }
+    }
+    true
 }
 
 /// Decode a signed number with 1, 2 or 3 bytes.
@@ -377,6 +443,22 @@ fn is_char_boundary(b: u8) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn validates_dynamic_tries_before_use() {
+        for trie in [EN_TRIE, DE_TRIE, EL_TRIE, PL_TRIE] {
+            assert!(valid_trie(trie));
+            assert!(!valid_trie(&trie[..trie.len() - 1]));
+        }
+        for invalid in [
+            &[][..],
+            &[0; 5],
+            b"not a trie",
+            &[0, 0, 0, 4, 33, b'a', 127],
+        ] {
+            assert!(!valid_trie(invalid));
+        }
+    }
+
     static EN_TRIE: &[u8] = include_bytes!("../tries/en.bin");
     static DE_TRIE: &[u8] = include_bytes!("../tries/de.bin");
     static EL_TRIE: &[u8] = include_bytes!("../tries/el.bin");
@@ -387,6 +469,23 @@ mod tests {
         let word = hyphenated.replace('-', "");
         let syllables = hyphenate(&word, trie, left, right);
         assert_eq!(syllables.join("-"), hyphenated);
+    }
+
+    #[test]
+    fn finnish() {
+        let (left, right) = default_bounds("fi");
+        for expected in [
+            "ää-ni-oi-keus",
+            "yli-o-pis-to",
+            "ra-vin-to-la",
+            "kah-vi",
+            "sa-na-kir-ja",
+            "lai-va",
+            "tie-to-ko-ne",
+            "kaa-ri",
+        ] {
+            test_lang(include_bytes!("../tries/fi.bin"), left, right, expected);
+        }
     }
 
     #[test]
@@ -461,6 +560,8 @@ mod tests {
         assert_eq!(default_bounds("en"), (2, 3));
         assert_eq!(default_bounds("de"), (2, 2));
         assert_eq!(default_bounds("el"), (1, 1));
+        assert_eq!(default_bounds("gl"), (2, 2));
+        assert_eq!(default_bounds("hi"), (2, 2));
         assert_eq!(default_bounds("pt"), (2, 3));
     }
 

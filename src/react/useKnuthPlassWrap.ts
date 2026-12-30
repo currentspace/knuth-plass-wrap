@@ -1,26 +1,9 @@
-import { use, useMemo, useDeferredValue } from "react";
+import { useMemo, useDeferredValue } from "react";
 import type { Line, HzLine, LayoutOptions } from "../core/types.js";
-import { init } from "../core/wasm.js";
+import { useEngine } from "../hooks/useEngine.js";
 import { layoutWithSharedFont } from "../core/font-pool.js";
 import { useLayoutFont } from "../hooks/useLayoutFont.js";
 import { SIMILAR_DEM } from "../core/constants.js";
-import { loadHyphenationLangs } from "../core/hyphenation.js";
-
-let _initPromise: Promise<void> | null = null;
-function ensureWasmInit(): Promise<void> {
-  _initPromise ??= init();
-  return _initPromise;
-}
-
-const _hyphenCache = new Map<string, Promise<void>>();
-function ensureHyphenationData(lang: string): Promise<void> {
-  let p = _hyphenCache.get(lang);
-  if (!p) {
-    p = loadHyphenationLangs([lang]);
-    _hyphenCache.set(lang, p);
-  }
-  return p;
-}
 
 /**
  * Options for {@link useKnuthPlassWrap}.
@@ -36,6 +19,10 @@ export interface UseKnuthPlassWrapOptions {
   lineWidth: number;
   /** CSS font-weight. Passed to HarfBuzz for variable font shaping. Default: `400`. */
   fontWeight?: number;
+  /** Starting width axis as a percentage of normal. Default: 100. */
+  fontStretch?: number;
+  /** Italic slant in degrees, matching LayoutOptions. */
+  ital?: number;
   /** Enable standard ligatures in HarfBuzz shaping. Default: `true`. */
   liga?: boolean;
   /** Optical sizing axis value for HarfBuzz shaping.
@@ -90,6 +77,8 @@ export function useKnuthPlassWrap(
     fontSize,
     lineWidth,
     fontWeight = 400,
+    fontStretch = 100,
+    ital = 0,
     liga = true,
     opsz,
     profile = "web",
@@ -101,8 +90,8 @@ export function useKnuthPlassWrap(
     hz,
   } = options;
 
-  use(ensureWasmInit());
-  if (hyphenate) use(ensureHyphenationData(lang));
+  const engine = useEngine(hyphenate && !!fontData?.byteLength, lang);
+  if (engine.error) throw engine.error;
 
   useLayoutFont(fontData);
   const deferredLineWidth = useDeferredValue(lineWidth);
@@ -117,11 +106,13 @@ export function useKnuthPlassWrap(
       fontSize,
       lineWidth: deferredLineWidth,
       fontWeight,
+      fontStretch,
+      ital,
       liga,
       opsz: effectiveOpsz,
       profile,
       hyphenate,
-      lang,
+      lang: engine.lang,
       dir,
       writingMode,
       similarityDemerits: similarity ? SIMILAR_DEM : 0,
@@ -134,11 +125,13 @@ export function useKnuthPlassWrap(
     fontSize,
     deferredLineWidth,
     fontWeight,
+    fontStretch,
+    ital,
     liga,
     effectiveOpsz,
     profile,
     hyphenate,
-    lang,
+    engine,
     dir,
     writingMode,
     similarity,

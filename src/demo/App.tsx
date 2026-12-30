@@ -20,7 +20,8 @@ import { init } from "../core/wasm";
 import { lineStyle } from "../core/line-style";
 import { layoutWithSharedFont } from "../core/font-pool";
 import { useLayoutFont } from "../hooks/useLayoutFont";
-import { hasHyphenationData, loadHyphenationData } from "../core/hyphenation";
+import { loadHyphenationLangs } from "../core/hyphenation";
+import { fontSource } from "../core/font-source";
 import type { HzLine, Line } from "../core/types";
 import {
   COMPARISON_CASES,
@@ -44,19 +45,16 @@ import "./comparison.css";
 const LOCAL_REPO = "https://github.com/currentspace/knuth-plass-wrap";
 const JUSTIF_REPO = "https://github.com/lyallcooper/justif";
 const JUSTIF_RELEASE = `https://www.npmjs.com/package/justif/v/${justifVersion}`;
+const JUSTIF_LICENSE = import.meta.env.DEV
+  ? `https://unpkg.com/justif@${justifVersion}/LICENSE`
+  : "/justif-LICENSE.txt";
 const JUSTIF_DOCS = JUSTIF_REPO + "#interactive-inline-content";
-const EN_HYPHENATION_URL = new URL(
-  "../../crates/hypher-dynamic/tries/en.bin",
-  import.meta.url,
-).href;
-
 type Profile = "controlled" | "product";
 type EngineKey = "local" | "justif";
 
 const fontLoadCache = new Map<string, Promise<void>>();
 const engineFontCache = new Map<string, Promise<ArrayBuffer>>();
 const localLayoutCache = new Map<string, Promise<LocalLayoutResult>>();
-let engineReadyPromise: Promise<void> | null = null;
 
 interface LocalLayoutResult {
   lines: Line[] | HzLine[];
@@ -76,33 +74,14 @@ function ensureCssFont(font: ComparisonFont): Promise<void> {
   return promise;
 }
 
-function ensureEngineReady(): Promise<void> {
-  engineReadyPromise ??= (async () => {
-    await init();
-    if (!hasHyphenationData("en")) {
-      const response = await fetch(EN_HYPHENATION_URL);
-      if (!response.ok) {
-        throw new Error(`English hyphenation data failed: ${response.status}`);
-      }
-      loadHyphenationData("en", await response.arrayBuffer());
-    }
-  })();
-  return engineReadyPromise;
-}
-
 function ensureEngineFont(font: ComparisonFont): Promise<ArrayBuffer> {
   let promise = engineFontCache.get(font.id);
   if (!promise) {
-    promise = Promise.all([
-      ensureEngineReady(),
-      ensureCssFont(font),
-      fetch(font.fileUrl).then((response) => {
-        if (!response.ok) {
-          throw new Error(`Font failed: ${font.fileLabel} (${response.status})`);
-        }
-        return response.arrayBuffer();
-      }),
-    ]).then(([, , binary]) => binary);
+    const source = fontSource(font.fileUrl);
+    promise = Promise.all([init(), ensureCssFont(font), source.ready]).then(([, , data]) => {
+      if (data instanceof Error) throw data;
+      return data;
+    });
     engineFontCache.set(font.id, promise);
   }
   return promise;
@@ -120,7 +99,8 @@ function ensureLocalLayout(
 ): Promise<LocalLayoutResult> {
   let promise = localLayoutCache.get(signature);
   if (!promise) {
-    promise = Promise.resolve().then(() => {
+    const ready = hyphenate ? loadHyphenationLangs(["en"]) : Promise.resolve();
+    promise = ready.then(() => {
       const started = performance.now();
       try {
         const lines = layoutWithSharedFont(fontData, {
@@ -1194,9 +1174,10 @@ function MethodSection(): ReactNode {
       </div>
 
       <p className="font-note">
-        Font binaries used here come from this repository’s Google Fonts
-        download set. See <a href="/fonts/OFL.txt">font licensing</a>{" "}
-        and the individual upstream family directories for copyright notices.
+        This demo uses Google Fonts, HarfRust and Hypher. See the{" "}
+        <a href="/fonts/OFL.txt">font licenses</a>,{" "}
+        <a href="/THIRD_PARTY_NOTICES.txt">software and dictionary notices</a>{" "}
+        and <a href={JUSTIF_LICENSE}>Justif license</a>.
       </p>
     </section>
   );

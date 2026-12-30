@@ -17,7 +17,10 @@ jobs:
         working-directory: wasm
       - run: cargo test --locked
         working-directory: crates/hypher-dynamic
-      - name: Check harfrust-lite (no shapers)
+      - name: Test harfrust-lite with the web build's features
+        run: cargo test
+        working-directory: crates/harfrust-lite
+      - name: Check harfrust-lite without Apple or script-specific shaping
         run: cargo check --no-default-features --features std
         working-directory: crates/harfrust-lite
       - name: Test harfrust-lite (all features)
@@ -46,6 +49,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:package
+      - run: node scripts/generate-notices.mjs --check
+      - run: bash scripts/download-fonts.sh
 
       - name: Report WASM size
         run: |

@@ -111,18 +111,18 @@ dependencies = [
 
 [[package]]
 name = "harfrust-lite"
-version = "0.6.0"
+version = "0.16.2"
 dependencies = [
  "bitflags",
  "bytemuck",
- "core_maths",
  "read-fonts",
  "smallvec",
+ "yoke",
 ]
 
 [[package]]
 name = "hypher-dynamic"
-version = "0.1.0"
+version = "0.1.8"
 
 [[package]]
 name = "icu_collections"
@@ -233,7 +233,6 @@ dependencies = [
  "harfrust-lite",
  "hypher-dynamic",
  "icu_segmenter",
- "read-fonts",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",
@@ -299,7 +298,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
 dependencies = [
  "bytemuck",
- "core_maths",
  "foldhash",
  "font-types",
  "once_cell",

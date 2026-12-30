@@ -1,48 +1,34 @@
-import { ensureRawFont } from "../lib/decode-woff2.js";
+import { prepareFontBinary } from "../lib/resolve-font-binary.js";
+import { fontSource } from "./font-source.js";
 
 export interface Face {
   data: ArrayBuffer;
   face: FontFace;
 }
-let serial = 0;
-interface Entry { ready: Promise<Face>; users: number }
-const byStyle = new Map<string, Map<string | ArrayBuffer, Entry>>();
-
-async function loadFace(source: string | ArrayBuffer, style: string): Promise<Face> {
-  let bytes: ArrayBuffer;
-  if (typeof source === "string") {
-    const response = await fetch(source);
-    if (!response.ok) throw new Error(`Font request failed (${response.status})`);
-    bytes = await response.arrayBuffer();
-  } else {
-    bytes = source;
-  }
-  const data = await ensureRawFont(bytes);
-  const face = new FontFace(`__kp_web_${++serial}`, data, { style, weight: "1 1000", stretch: "25% 200%" });
-  await face.load();
-  document.fonts.add(face);
-  return { data, face };
-}
 
 export function acquireFace(source: string | ArrayBuffer, style = "normal"): { ready: Promise<Face>; release: () => void } {
-  const faces = byStyle.get(style) ?? new Map<string | ArrayBuffer, Entry>();
-  byStyle.set(style, faces);
-  const entry = faces.get(source) ?? { ready: loadFace(source, style), users: 0 };
-  faces.set(source, entry);
-  entry.users++;
+  const asset = fontSource(source);
+  const releaseSource = asset.retain();
+  let released = false;
+  let releaseFace: (() => void) | undefined;
+  const ready = asset.ready.then(async (data) => {
+    if (data instanceof Error) throw data;
+    const registration = prepareFontBinary("web", data, style);
+    await registration.ready;
+    if (registration.error) throw registration.error;
+    if (!released) releaseFace = registration.retain();
+    return { data, face: registration.faces[0] };
+  }).catch((error: unknown) => {
+    asset.forget();
+    releaseSource();
+    throw error;
+  });
   return {
-    ready: entry.ready,
-    release: () => {
-      if (--entry.users === 0) {
-        // A React ref can be reattached in the same commit. Let the new
-        // view reuse the in-flight request before releasing the last face.
-        void entry.ready.then(({ face }) => {
-          if (!entry.users) {
-            faces.delete(source);
-            document.fonts.delete(face);
-          }
-        }, () => { if (!entry.users) faces.delete(source); });
-      }
+    ready,
+    release() {
+      released = true;
+      releaseFace?.();
+      releaseSource();
     },
   };
 }

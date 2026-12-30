@@ -2,20 +2,22 @@ import { keyedLines } from "../lib/keyed-lines";
 import {
   use,
   useMemo,
+  useCallback,
+  useState,
   useDeferredValue,
   type ReactNode,
   type CSSProperties,
 } from "react";
 import type { HzLine } from "../core/types";
 import { SIMILAR_DEM } from "../core/constants";
-import { layoutParagraph, isReady } from "../core/wasm";
-import { shapingCSS, detectWdthSupport } from "../lib/measure";
-import { registerFontBinary } from "../lib/resolve-font-binary";
+import { layoutWithSharedFont } from "../core/font-pool";
+import { lineStyle } from "../core/line-style";
+import { useEngine } from "../hooks/useEngine";
+import { useLayoutFont } from "../hooks/useLayoutFont";
+import { detectWdthSupport } from "../lib/measure";
+import { prepareFontBinary } from "../lib/resolve-font-binary";
 import type { WdthRange } from "../lib/types";
 import { Card } from "./Card";
-
-// Browser shapers can land a few pixels wider than harfrust on CI/Linux.
-const BROWSER_LAYOUT_SAFETY_PX = 10;
 
 function intersectWdthRanges(
   provided: WdthRange | null | undefined,
@@ -89,7 +91,6 @@ export function KPHarfrustCard({
   style: containerStyle,
 }: KPHarfrustCardProps): ReactNode {
   const deferredWidth = useDeferredValue(width);
-  const layoutWidth = Math.max(1, deferredWidth - BROWSER_LAYOUT_SAFETY_PX);
   const simDem = similarity ? SIMILAR_DEM : 0;
   const lh = lineHeight ?? Math.round(fontSize * 1.6);
 
@@ -109,33 +110,37 @@ export function KPHarfrustCard({
     return fontBinary;
   }, [fontBinary, fontBinaryMap, fontWeight]);
 
-  const { scopedFamily, fontReady } = useMemo(() => {
-    if (effectiveBinary.byteLength === 0)
-      return { scopedFamily: fontFamily, fontReady: Promise.resolve() };
-    const { name, ready } = registerFontBinary(fontFamily, effectiveBinary);
-    return { scopedFamily: `"${name}", ${fontFamily}`, fontReady: ready };
-  }, [effectiveBinary, fontFamily]);
-
-  use(fontReady);
-
-  const effectiveWdthRange = useMemo(() => {
-    const renderedRange = detectWdthSupport(`${fontSize}px ${scopedFamily}`, liga);
-    return intersectWdthRanges(wdthRange, renderedRange);
-  }, [wdthRange, fontSize, scopedFamily, liga]);
+  const engine = useEngine(hyphenate && effectiveBinary.byteLength > 0, "en");
+  const registration = effectiveBinary.byteLength ? prepareFontBinary(fontFamily, effectiveBinary) : null;
+  if (registration) use(registration.ready);
+  const failure = engine.error ?? registration?.error;
+  useLayoutFont(failure ? null : effectiveBinary);
+  const scopedFamily = registration ? `"${registration.name}", ${fontFamily}` : fontFamily;
+  const [renderedRange, setRenderedRange] = useState<WdthRange | null>(null);
+  const attach = useCallback((element: HTMLDivElement | null) => {
+    if (!element || failure || !registration) return;
+    // Probe the browser's response only once the face is actually installed.
+    const release = registration.retain();
+    setRenderedRange(detectWdthSupport(`${fontSize}px ${scopedFamily}`, liga));
+    return release;
+  }, [failure, registration, fontSize, scopedFamily, liga]);
+  const effectiveWdthRange = useMemo(
+    () => intersectWdthRanges(wdthRange, renderedRange), [wdthRange, renderedRange],
+  );
 
   const lines = useMemo(() => {
-    if (effectiveBinary.byteLength === 0 || !isReady()) return [] as HzLine[];
-    return layoutParagraph(effectiveBinary, {
+    if (failure || effectiveBinary.byteLength === 0) return [] as HzLine[];
+    return layoutWithSharedFont(effectiveBinary, {
       text,
       fontSize,
-      lineWidth: layoutWidth,
+      lineWidth: deferredWidth,
       fontWeight,
       liga,
       opsz: wasmOpsz,
       ital: wasmItal,
       hyphenate,
       similarityDemerits: simDem,
-      lang: "en",
+      lang: engine.lang,
       dir: "auto",
       writingMode: "horizontal-tb",
       hz: effectiveWdthRange ?? undefined,
@@ -143,7 +148,9 @@ export function KPHarfrustCard({
   }, [
     text,
     fontSize,
-    layoutWidth,
+    deferredWidth,
+    failure,
+    engine,
     hyphenate,
     simDem,
     effectiveBinary,
@@ -156,49 +163,18 @@ export function KPHarfrustCard({
 
   const hasHz = effectiveWdthRange && lines.some((l) => l.wdth !== 100);
   const note = `${lines.length} lines${hasHz ? " · Hz" : ""}`;
-  const shaping = shapingCSS(liga) as CSSProperties;
 
   return (
     <Card label="Knuth–Plass — Harfrust" accent="#1a6b5a" note={note} sourceUrl={sourceUrl}>
-      <div className={className} style={{ width: deferredWidth, ...containerStyle }}>
-        {keyedLines(lines).map(({ line, key }) => {
-          const isJustified = !line.last && line.segments.length > 1;
-          const isHz = line.wdth !== 100;
-
-          const fvsParts: string[] = [];
-          if (isHz) fvsParts.push(`'wdth' ${line.wdth}`);
-          if (typeof opticalSizing === "number") {
-            fvsParts.push(`'opsz' ${opticalSizing}`);
-          } else if (opticalSizing === "auto" && fvsParts.length > 0) {
-            fvsParts.push(`'opsz' ${fontSize}`);
-          }
-
-          const baseStyle: CSSProperties = {
-            width: deferredWidth,
-            height: lh,
-            fontFamily: scopedFamily,
-            fontSize,
-            fontWeight,
-            fontStyle,
-            fontOpticalSizing: opticalSizing === "auto" ? "auto" : "none",
-            lineHeight: `${lh}px`,
-            color,
-            whiteSpace: "nowrap",
-            fontVariationSettings: fvsParts.length > 0 ? fvsParts.join(",") : undefined,
-            ...shaping,
-          };
-
-          if (isJustified) {
-            baseStyle.textAlign = "justify";
-            baseStyle.textAlignLast = "justify";
-          }
-
-          return (
-            <div key={key} style={baseStyle}>
-              {line.text}
-            </div>
-          );
-        })}
+      <div ref={attach} className={className} style={{ width: deferredWidth, ...containerStyle }}>
+        {failure || !lines.length ? text : keyedLines(lines).map(({ line, key }) => (
+          <div key={key} style={{
+            ...lineStyle(line, wasmOpsz, liga, wasmItal), width: deferredWidth, height: lh,
+            fontFamily: scopedFamily, fontSize, fontWeight, fontStyle, color, lineHeight: `${lh}px`,
+          }}>
+            {line.text}
+          </div>
+        ))}
       </div>
     </Card>
   );

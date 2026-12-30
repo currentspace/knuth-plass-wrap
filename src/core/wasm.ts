@@ -3,8 +3,8 @@ import type { BinaryData, Line, HzLine, InitInput, LayoutOptions } from "./types
 import { SIMILAR_DEM } from "./constants.js";
 import { _setHyphenationBindings } from "./hyphenation.js";
 
-type RawLayoutFn = (
-  font_data: Uint8Array,
+type RawLayoutFn<T> = (
+  font: T,
   font_size_px: number,
   text: string,
   line_width: number,
@@ -20,6 +20,7 @@ type RawLayoutFn = (
   opsz: number,
   ital: number,
   tex: boolean,
+  font_stretch: number,
 ) => Line[] | HzLine[];
 
 type RawMeasureFn = (
@@ -35,25 +36,6 @@ type RawMeasureFn = (
 
 type RawRegisterFontFn = (font_data: Uint8Array) => number;
 type RawUnregisterFontFn = (handle: number) => boolean;
-type RawLayoutWithFontFn = (
-  font_handle: number,
-  font_size_px: number,
-  text: string,
-  line_width: number,
-  sim_dem: number,
-  hyphenate: boolean,
-  lang: string,
-  dir: string,
-  writing_mode: string,
-  hz_min: number,
-  hz_max: number,
-  liga: boolean,
-  font_weight: number,
-  opsz: number,
-  ital: number,
-  tex: boolean,
-) => Line[] | HzLine[];
-
 type RunSolver = (units: unknown[], styles: unknown[], width: number, similarity: number,
   options: { tracking: number; lastLineMinWidth: number; tex: boolean; stretch: number; shrink: number; pull: number;
     opticalMargin: number; hzMin: number; hzMax: number }, measured?: number[][]) => {
@@ -73,11 +55,11 @@ export const solveRuns: RunSolver = (...args) => {
   return _solveRuns(...args);
 };
 
-let _layoutFn: RawLayoutFn | null = null;
+let _layoutFn: RawLayoutFn<Uint8Array> | null = null;
 let _measureFn: RawMeasureFn | null = null;
 let _registerFontFn: RawRegisterFontFn | null = null;
 let _unregisterFontFn: RawUnregisterFontFn | null = null;
-let _layoutWithFontFn: RawLayoutWithFontFn | null = null;
+let _layoutWithFontFn: RawLayoutFn<number> | null = null;
 let _initPromise: Promise<void> | null = null;
 
 function toUint8Array(data: BinaryData): Uint8Array {
@@ -111,7 +93,12 @@ function toUint8Array(data: BinaryData): Uint8Array {
  * await init(fetch("/my-path/kp_break_wasm_bg.wasm"));
  * ```
  */
-export async function init(input?: InitInput): Promise<void> {
+export function init(input?: InitInput): Promise<void> {
+  return initWith(() => input);
+}
+
+/** Defer filesystem reads until this caller actually owns initialization. */
+export async function initWith(source: () => InitInput | undefined): Promise<void> {
   if (_layoutFn) return;
   if (_initPromise) {
     await _initPromise;
@@ -121,6 +108,7 @@ export async function init(input?: InitInput): Promise<void> {
   _initPromise = (async () => {
     const mod = await import("../../wasm/pkg/kp_break_wasm.js");
 
+    const input = source();
     if (input !== undefined) {
       await mod.default({ module_or_path: input });
     } else {
@@ -129,11 +117,11 @@ export async function init(input?: InitInput): Promise<void> {
 
     _prepareRuns = mod.prepare_runs as PrepareRuns;
     _solveRuns = mod.layout_runs as RunSolver;
-    _layoutFn = mod.layout_paragraph as RawLayoutFn;
+    _layoutFn = mod.layout_paragraph;
     _measureFn = mod.measure_word_width;
     _registerFontFn = mod.register_layout_font;
     _unregisterFontFn = mod.unregister_layout_font;
-    _layoutWithFontFn = mod.layout_paragraph_for_font as RawLayoutWithFontFn;
+    _layoutWithFontFn = mod.layout_paragraph_for_font;
 
     _setHyphenationBindings(mod.load_hyphenation_data, mod.has_hyphenation_data);
   })();
@@ -187,37 +175,7 @@ export function layoutParagraph(
     );
   }
 
-  const data = toUint8Array(fontData);
-  const simDem = options.similarityDemerits ?? (options.profile === "tex" ? 0 : SIMILAR_DEM);
-  const hyphenate = options.hyphenate ?? false;
-  const lang = options.lang ?? "en";
-  const dir = options.dir ?? "auto";
-  const writingMode = options.writingMode ?? "horizontal-tb";
-  const hzMin = options.hz?.min ?? 0;
-  const hzMax = options.hz?.max ?? 0;
-  const liga = options.liga ?? true;
-  const fontWeight = options.fontWeight ?? 400;
-  const opsz = options.opsz ?? options.fontSize;
-  const ital = options.ital ?? 0;
-
-  return _layoutFn(
-    data,
-    options.fontSize,
-    options.text,
-    options.lineWidth,
-    simDem,
-    hyphenate,
-    lang,
-    dir,
-    writingMode,
-    hzMin,
-    hzMax,
-    liga,
-    fontWeight,
-    opsz,
-    ital,
-    options.profile === "tex",
-  );
+  return layout(_layoutFn, toUint8Array(fontData), options);
 }
 
 /**
@@ -257,35 +215,19 @@ export function layoutParagraphWithFont(
     );
   }
 
-  const simDem = options.similarityDemerits ?? (options.profile === "tex" ? 0 : SIMILAR_DEM);
-  const hyphenate = options.hyphenate ?? false;
-  const lang = options.lang ?? "en";
-  const dir = options.dir ?? "auto";
-  const writingMode = options.writingMode ?? "horizontal-tb";
-  const hzMin = options.hz?.min ?? 0;
-  const hzMax = options.hz?.max ?? 0;
-  const liga = options.liga ?? true;
-  const fontWeight = options.fontWeight ?? 400;
-  const opsz = options.opsz ?? options.fontSize;
-  const ital = options.ital ?? 0;
+  return layout(_layoutWithFontFn, fontHandle, options);
+}
 
-  return _layoutWithFontFn(
-    fontHandle,
-    options.fontSize,
-    options.text,
-    options.lineWidth,
-    simDem,
-    hyphenate,
-    lang,
-    dir,
-    writingMode,
-    hzMin,
-    hzMax,
-    liga,
-    fontWeight,
-    opsz,
-    ital,
-    options.profile === "tex",
+// Both entry points must pass exactly the same axes, language and features.
+function layout<T>(run: RawLayoutFn<T>, font: T, options: LayoutOptions): Line[] | HzLine[] {
+  const tex = options.profile === "tex";
+  return run(
+    font, options.fontSize, options.text, options.lineWidth,
+    options.similarityDemerits ?? (tex ? 0 : SIMILAR_DEM),
+    options.hyphenate ?? false, options.lang ?? "en", options.dir ?? "auto",
+    options.writingMode ?? "horizontal-tb", options.hz?.min ?? 0, options.hz?.max ?? 0,
+    options.liga ?? true, options.fontWeight ?? 400, options.opsz ?? options.fontSize,
+    options.ital ?? 0, tex, options.fontStretch ?? 100,
   );
 }
 

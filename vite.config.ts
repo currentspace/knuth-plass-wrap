@@ -3,11 +3,7 @@ import react from "@vitejs/plugin-react";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { copyFileSync, mkdirSync } from "node:fs";
-
-const HYPHENATION_LANGS = [
-  "en", "fr", "de", "es", "it", "pt", "nl", "sv", "no",
-  "da", "fi", "pl", "cs", "hu", "ru", "el", "tr",
-];
+import { HYPHENATION_LANGS } from "./src/core/dictionaries.js";
 
 function copyWasmPlugin(): Plugin {
   return {
@@ -15,6 +11,10 @@ function copyWasmPlugin(): Plugin {
     closeBundle() {
       const distWasm = resolve(import.meta.dirname, "dist/wasm");
       mkdirSync(distWasm, { recursive: true });
+      copyFileSync(
+        resolve(import.meta.dirname, "public/THIRD_PARTY_NOTICES.txt"),
+        resolve(distWasm, "THIRD_PARTY_NOTICES.txt"),
+      );
       // Keep the decoder lazy even for standalone ESM and UMD consumers.
       const decoder = fileURLToPath(import.meta.resolve("woff2-encoder/decompress"));
       copyFileSync(decoder, resolve(distWasm, "woff2-decompress.js"));
@@ -66,9 +66,17 @@ function rewriteWasmImportPlugin(): Plugin {
 export default defineConfig(({ mode }): UserConfig => {
   if (mode === "demo") {
     return {
-      plugins: [react()],
+      plugins: [react(), {
+        name: "bundle-demo-dictionaries",
+        enforce: "pre",
+        transform(code, id) {
+          if (id.endsWith("/core/hyphenation.ts")) return code.replace("/* @vite-ignore */", "");
+        },
+      }],
       build: {
         outDir: "dist/client",
+        // Keep small dictionaries such as Finnish out of the initial JS too.
+        assetsInlineLimit: (file) => file.endsWith(".bin") ? false : undefined,
       },
     };
   }

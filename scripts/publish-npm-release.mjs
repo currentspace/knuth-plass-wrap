@@ -152,6 +152,10 @@ function packagedFiles(directory, name) {
 }
 
 function assertPackageLayout(manifest) {
+  run(process.execPath, ["scripts/generate-notices.mjs", "--check"]);
+  if (!readFileSync("dist/wasm/THIRD_PARTY_NOTICES.txt").equals(readFileSync("public/THIRD_PARTY_NOTICES.txt"))) {
+    throw new Error("The packaged third-party notices differ from the verified source.");
+  }
   const files = packagedFiles(ROOT_DIR, manifest.name);
   const requiredFiles = [
     "LICENSE",
@@ -174,6 +178,8 @@ function assertPackageLayout(manifest) {
     "dist/wasm/kp_break_wasm_bg.wasm",
     "dist/wasm/woff2-decompress.js",
     "dist/wasm/woff2-LICENSE.txt",
+    "dist/wasm/THIRD_PARTY_NOTICES.txt",
+    "dist/wasm/hyphenation/fi.bin",
     "dist/wasm/hyphenation/en.bin",
     "dist/wasm/hyphenation/de.bin",
   ];

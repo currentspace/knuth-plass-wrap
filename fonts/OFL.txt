@@ -1,22 +1,59 @@
 FONT NOTICES FOR THE COMPARISON SITE
 
-The comparison site uses the following unmodified font files:
+Google Fonts snapshot d50d12f162efc7bde4ce60f64b03949c56c9f317
+https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl
 
-- Literata[opsz,wght].ttf
-  Copyright 2017 The Literata Project Authors
-  https://github.com/googlefonts/literata
-- RobotoFlex-VariableFont.ttf
-  Copyright 2011 The Roboto Flex Project Authors
-  https://github.com/googlefonts/roboto-flex
-- EBGaramond[wght].ttf
-  Copyright 2017 The EB Garamond Project Authors
-  https://github.com/octaviopardo/EBGaramond12
-- SourceSans3[wght].ttf
-  Copyright 2010-2020 Adobe, with Reserved Font Name "Source".
-  Source is a trademark of Adobe in the United States and/or other countries.
-- DMMono-Regular.ttf and DMMono-Medium.ttf
-  Copyright 2020 The DM Mono Project Authors
-  https://github.com/googlefonts/dm-mono
+DMMono-Medium.ttf and DMMono-Regular.ttf
+  Copyright 2020 The DM Mono Project Authors (https://www.github.com/googlefonts/dm-mono)
+  ofl/dmmono/OFL.txt
+
+EBGaramond[wght].ttf
+  Copyright 2017 The EB Garamond Project Authors (https://github.com/octaviopardo/EBGaramond12)
+  ofl/ebgaramond/OFL.txt
+
+EncodeSans[wdth,wght].ttf
+  Copyright 2020 The Encode Project Authors (https://github.com/thundernixon/Encode-Sans), with Reserved Font Name "Encode Sans”.
+  ofl/encodesans/OFL.txt
+
+Inconsolata[wdth,wght].ttf
+  Copyright 2006 The Inconsolata Project Authors
+  ofl/inconsolata/OFL.txt
+
+Inter[opsz,wght].ttf
+  Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+  ofl/inter/OFL.txt
+
+Literata[opsz,wght].ttf
+  Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
+  ofl/literata/OFL.txt
+
+Lora[wght].ttf
+  Copyright 2011 The Lora Project Authors (https://github.com/cyrealtype/Lora-Cyrillic), with Reserved Font Name "Lora".
+  ofl/lora/OFL.txt
+
+NotoSans[wdth,wght].ttf
+  Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+  ofl/notosans/OFL.txt
+
+NotoSansDisplay[wdth,wght].ttf
+  Copyright 2012 Google Inc. All Rights Reserved.
+  ofl/notosansdisplay/OFL.txt
+
+Roboto[wdth,wght].ttf
+  Copyright 2011 The Roboto Project Authors (https://github.com/googlefonts/roboto-classic)
+  ofl/roboto/OFL.txt
+
+RobotoFlex-VariableFont.ttf
+  Copyright 2017 The Roboto Flex Project Authors (https://github.com/TypeNetwork/Roboto-Flex)
+  ofl/robotoflex/OFL.txt
+
+RobotoSerif[GRAD,opsz,wdth,wght].ttf
+  Copyright 2020 The Roboto Serif Project Authors (https://github.com/googlefonts/RobotoSerif)
+  ofl/robotoserif/OFL.txt
+
+SourceSans3[wght].ttf
+  Copyright 2010-2020 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'. All Rights Reserved. Source is a trademark of Adobe in the United States and/or other countries.
+  ofl/sourcesans3/OFL.txt
 
 These font files are licensed under the SIL Open Font License, Version 1.1.
 

@@ -59,8 +59,11 @@ export function browserMeasurements(cache: Map<string, number>, optical: boolean
         previous = -1;
         return () => [0, 0, 0, 0, 0, 0];
       }
-      const face = faces[styles[unit.style].font];
-      if (unit.style !== previous || unit.leading) {
+      // CSS face identity includes language and all shaping properties.
+      // A change to nowrap or hyphenation alone preserves prefix context.
+      const faceId = styles[unit.style].font;
+      const face = faces[faceId];
+      if (faceId !== previous || unit.leading) {
         prefix = "";
         prior = () => 0;
       }
@@ -70,18 +73,17 @@ export function browserMeasurements(cache: Map<string, number>, optical: boolean
       const marked = unit.opportunity === "hyphen" || unit.opportunity === "soft-hyphen";
       const markedWidth = request(face, marked ? prefix + "-" : "");
       const next = index + 1 < units.length ? units[index + 1] : undefined;
-      // A trailing space can kern with the preceding glyph. It belongs
-      // to this span, while the next word can start a new shaping run.
-      // Discard both the space and its kerning at a line break.
-      const suffix = marked && next?.style === unit.style && !next.leading && !unit.trailing
+      // Include both neighbors when measuring retained glue, so a break
+      // discards the space and its kerning on both sides.
+      const suffix = (marked || unit.gap) && typeof next?.style === "number" && styles[next.style].font === faceId && !next.leading && !unit.trailing
         ? next.text : "";
       const after = request(face, suffix);
       const pair = suffix ? prefix + suffix : "";
-      const joined = request(face, unit.gap ? prefix + " " : pair);
+      const joined = request(face, unit.gap ? prefix + " " + suffix : pair);
       const chars = optical ? Array.from(unit.text) : [];
       const first = request(face, chars[0] ?? "");
       const last = request(face, chars[chars.length - 1] ?? "");
-      previous = unit.gap || unit.trailing || unit.opportunity === "unicode" ? -1 : unit.style;
+      previous = unit.gap || unit.trailing || unit.opportunity === "unicode" ? -1 : faceId;
       prior = total;
       return () => {
         const separate = total() + after();

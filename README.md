@@ -2,7 +2,7 @@
 
 Knuth–Plass line breaking for the web, with a TeX profile tested against LuaLaTeX.
 
-Chooses line breaks across a whole paragraph using the algorithm behind TeX. Measure CSS font stacks in the browser or use a [local fork of HarfRust](crates/harfrust-lite) compiled to WebAssembly for supplied files. The default build targets horizontal text and omits specialized script shapers. Test your fonts and scripts in the browsers you support.
+Chooses line breaks across a whole paragraph using the algorithm behind TeX. Measure CSS font stacks in the browser or use a [local fork of HarfRust](crates/harfrust-lite) compiled to WebAssembly for supplied files. The default build includes HarfRust’s script shapers and Apple font support. Layout is horizontal.
 
 ## Features
 
@@ -64,11 +64,14 @@ paragraphs, and restores the original nodes on teardown. Use the same font
 URL across paragraphs. A supplied `ArrayBuffer` also works. With no bundler,
 serve the complete `dist/` directory and import from `/dist/core.js`.
 
-Use plain horizontal, left-to-right text in a block with normal spacing
-and `white-space: normal` or `pre-line`. The adapter leaves inline markup,
+Use plain horizontal text in a block with normal spacing and
+`white-space: normal` or `pre-line`. Left-to-right text can mix supported
+scripts, such as Latin and Devanagari, when the font covers both.
+For Arabic or Hebrew, set `dir="rtl"` and the correct `lang`. The adapter leaves inline markup,
 editable content, unsupported scripts, missing glyphs and unfit lines in
 native layout. The browser also keeps native text if a font or dictionary
-fails to load. Copying a selection within one enhanced paragraph preserves
+fails to load. Call `refresh()` after changing the language or font stretch,
+or to retry a failed dictionary. Copying a selection within one enhanced paragraph preserves
 the source text and removes generated hyphens. See the
 [browser findings and scope](docs/BROWSER_RENDERING.md).
 
@@ -170,10 +173,12 @@ layout. Inspect `data-kp-status` (`loading`, `enhanced`, `native`),
 
 Both rich adapters support horizontal inline prose with normal HTML
 whitespace, explicit nowrap scopes, `<br>`, `<wbr>` and soft hyphens.
-They can hyphenate inside links and account for sliced padding and borders.
-Chinese, Japanese and Korean can break at Unicode line boundaries across
-inline elements. For single-direction Arabic and Hebrew, use browser
-measurement with `dir="rtl"` and the appropriate `lang`. Mixed-direction
+They can hyphenate words that cross links or other inline elements when
+all parts share a language and allow automatic breaks. They also account
+for sliced padding and borders. ICU finds line breaks in Chinese, Japanese
+and Korean and word boundaries in Thai, Lao, Khmer and Myanmar text.
+Indic scripts, Arabic and Hebrew can use supplied files or browser measurement. Set `dir="rtl"` for Arabic or Hebrew and specify
+the appropriate `lang`. Mixed-direction
 text, unsupported content and geometry mismatches use native wrapping.
 Try the [typography lab](https://knuth-plass-wrap.current.space/#typography).
 See the [support boundaries and verification rules](docs/BROWSER_RENDERING.md#rich-paragraphs).
@@ -329,6 +334,44 @@ await init("https://cdn.example.com/kp_break_wasm_bg.wasm");
 await init(fetch("/my-path/kp_break_wasm_bg.wasm"));
 ```
 
+### Loading dictionaries
+
+The HTML and React adapters request available dictionaries when
+`hyphenate` is enabled. For headless layout, preload the languages once
+per WASM module. Resizing, changing fonts and switching back to a loaded
+language require no further dictionary downloads.
+
+```ts
+import { init, loadHyphenationLangs } from "knuth-plass-wrap/core";
+
+await init();
+await loadHyphenationLangs(["en-US", "en-GB", "fi"]); // en.bin and fi.bin
+```
+
+In Node, use `await initNode(undefined, { hyphenationLangs: ["en", "fi"] })`.
+Repeated calls reuse the initialized module and loaded dictionaries.
+
+- The shaper receives the original tag. Hyphenation prefers an installed
+  exact tag, then its primary language. Case and the choice of `-` or `_`
+  do not affect matching. `hasHyphenationData(tag)` checks the exact key.
+- The bundled files cover `cs da de el en es fi fr hu it nl no pl pt ru sv tr`.
+  Norwegian `nb` and `nn` fall back to `no`, following
+  [Hypher’s language table](https://github.com/typst/hypher/blob/d81cc506416bffef2a75ee2dc969d4b41bc36613/src/lang.rs#L103-L105).
+  Automatic adapters skip unsupported languages and keep authored breaks.
+  Explicit requests for unavailable bundled files reject.
+- A custom `baseUrl` or Node `hyphenationDir` uses the supplied tag as the
+  filename, including case. Concurrent requests for different URLs for
+  the same key reject the conflicting request. To replace installed data,
+  call `loadHyphenationData(tag, bytes)`. The loader validates the trie
+  before replacing it. A late download cannot overwrite an explicit install.
+  Mounted HTML and React layouts using that dictionary update automatically.
+- The engine can match decomposed accents such as the two dots in Finnish
+  `ä` against composed dictionary entries. Source text and UTF-16 offsets
+  keep the original spelling.
+- Call `refresh()` on either HTML adapter to retry a dictionary download.
+  For a failed font download, refresh a rich paragraph or reattach a
+  plain one. React components can retry on remount.
+
 ### `layoutParagraph(fontData, options): Line[] | HzLine[]`
 
 Lay out a paragraph. The entire pipeline — measurement, tokenisation, hyphenation, optimal breaking, and line construction — runs in a single WASM call.
@@ -340,19 +383,20 @@ Lay out a paragraph. The entire pipeline — measurement, tokenisation, hyphenat
 | `fontSize` | `number` | required | Font size in CSS px |
 | `lineWidth` | `number` | required | Target line width in CSS px |
 | `fontWeight` | `number` | `400` | Font weight (variable font axis) |
+| `fontStretch` | `number` | `100` | Starting `wdth` coordinate as a percentage of normal |
 | `liga` | `boolean` | `true` | Standard ligatures |
 | `opsz` | `number` | `fontSize` | Optical sizing axis value (0 = disabled) |
 | `ital` | `number` | `0` | Italic/slant axis (e.g. 12 for 12° slant) |
 | `hyphenate` | `boolean` | `false` | Automatic hyphenation |
 | `lang` | `string` | `"en"` | Shaping language. Hyphenation checks an installed exact key and then the primary language, such as `en` for `en-US` |
-| `dir` | `"auto" \| "ltr" \| "rtl"` | `"auto"` | Text direction metadata |
+| `dir` | `"auto" \| "ltr" \| "rtl"` | `"auto"` | Shaping direction for horizontal text |
 | `writingMode` | `"horizontal-tb" \| "vertical-rl" \| "vertical-lr"` | `"horizontal-tb"` | Writing-mode metadata. Optimization is currently horizontal-width based |
 | `similarityDemerits` | `number` | `2000` | Penalty for adjacent lines with different tightness (0 = disabled) |
 | `hz` | `{ min, max }` | — | Hz justification `wdth` axis range |
 
 ### `registerLayoutFont(fontData): number`
 
-Register font bytes once in the WASM engine and reuse the returned handle for repeated layouts. This avoids copying font bytes into WASM on every call and lets the shaping cache persist across calls. Unregister the handle when you finish using the font.
+Register font bytes once in the WASM engine and reuse the returned handle for repeated layouts. This avoids copying font bytes into WASM on every call and lets the shaping cache persist across calls. Each handle owns bounded caches of measurements, HarfRust shaping plans and font instances. Alternating languages and directions preserves other entries. Unregister the handle when you finish using the font.
 
 ```ts
 import {
@@ -392,14 +436,14 @@ Must be wrapped in a `<Suspense>` boundary.
 | `fontFamily` | `string` | — | CSS font-family (when managing `@font-face` yourself) |
 | `fontWeight` | `number` | `400` | CSS font-weight / variable font axis |
 | `fontStyle` | `string` | `"normal"` | CSS font-style |
-| `fontStretch` | `string` | `"100%"` | CSS font-stretch |
+| `fontStretch` | `string` or `number` | `"100%"` | CSS stretch keyword, percentage or numeric `wdth` coordinate for shaping and painting |
 | `lineHeight` | `number` | `1.6` | Line height multiplier |
 | `color` | `string` | `"#2a2623"` | Text colour |
 | `liga` | `boolean` | `true` | Standard ligatures |
 | `opticalSizing` | `"auto" \| "none" \| number` | `"auto"` | Optical sizing |
 | `hyphenate` | `boolean` | `false` | Automatic hyphenation |
-| `lang` | `string` | `"en"` | Language metadata |
-| `dir` | `"auto" \| "ltr" \| "rtl"` | `"auto"` | Text direction metadata |
+| `lang` | `string` | `"en"` | Shaping language and dictionary selection |
+| `dir` | `"auto" \| "ltr" \| "rtl"` | `"auto"` | Shaping direction for horizontal text |
 | `writingMode` | `"horizontal-tb" \| "vertical-rl" \| "vertical-lr"` | `"horizontal-tb"` | Writing-mode metadata |
 | `similarity` | `boolean` | `true` | Similarity demerits |
 | `hz` | `{ min, max }` | — | Hz justification `wdth` range |
@@ -419,18 +463,26 @@ Headless hook for custom rendering. Same WASM engine, you control the DOM.
 | `fontSize` | `number` | required | Font size in CSS px |
 | `lineWidth` | `number` | required | Target line width in CSS px |
 | `fontWeight` | `number` | `400` | Font weight |
+| `fontStretch` | `number` | `100` | Starting width as a percentage of normal |
+| `ital` | `number` | `0` | Italic slant in degrees |
 | `liga` | `boolean` | `true` | Ligatures |
 | `opsz` | `number` | `fontSize` | Optical sizing (0 = disabled) |
 | `hyphenate` | `boolean` | `false` | Hyphenation |
-| `lang` | `string` | `"en"` | Language metadata |
-| `dir` | `"auto" \| "ltr" \| "rtl"` | `"auto"` | Text direction metadata |
+| `lang` | `string` | `"en"` | Shaping language and dictionary selection |
+| `dir` | `"auto" \| "ltr" \| "rtl"` | `"auto"` | Shaping direction for horizontal text |
 | `writingMode` | `"horizontal-tb" \| "vertical-rl" \| "vertical-lr"` | `"horizontal-tb"` | Writing-mode metadata |
 | `similarity` | `boolean` | `true` | Similarity demerits |
 | `hz` | `{ min, max }` | — | Hz justification range |
 
 ### Font Registration Utilities
 
-When you provide `fontData` or `fontUrl` without a `fontFamily`, the component automatically registers the font binary as a scoped `@font-face` so the browser renders with the exact same bytes HarfBuzz shaped.
+When you provide `fontData` or `fontUrl` without a `fontFamily`, the component automatically registers a scoped face using the same bytes that HarfRust shapes.
+
+Active React and HTML views share the download and WOFF2 decode for the
+same URL. Pass the same immutable `ArrayBuffer` to share a font supplied
+as bytes. Different CSS styles can share the WASM font while keeping
+separate browser faces. The last view releases its handle and scoped
+faces. The explicit registrations below last for the page.
 
 ```ts
 import { registerFontBinary, registerFontBinaryMap } from "knuth-plass-wrap/core";
@@ -440,11 +492,11 @@ const { name, ready } = registerFontBinary("MyFont", arrayBuffer);
 await ready;
 
 // Static font family (multiple weights)
-const { name, ready } = registerFontBinaryMap("MyFont", [
+const family = registerFontBinaryMap("MyFont", [
   { binary: regular, weight: 400 },
   { binary: bold, weight: 700 },
 ]);
-await ready;
+await family.ready;
 ```
 
 ## Line Data
@@ -474,13 +526,18 @@ interface HzLine extends Line {
 }
 ```
 
-For a custom DOM renderer, use `Object.assign(element.style, lineStyle(line, opsz, liga))`
+For a custom DOM renderer, use `Object.assign(element.style, lineStyle(line, opsz, liga, ital))`
 from the core entry point. Set the same font face, size, weight and target
 width used for shaping. The headless APIs preserve mandatory breaks and
 collapse ordinary horizontal whitespace. A hard break ends justification
 even when more lines follow. The final line alone has `last: true`.
 
 ## Hz Justification
+
+Choose an absolute range that includes the starting `fontStretch`. For
+example, use `{ min: 70, max: 80 }` around a starting width of 75. The
+engine limits the range to the font’s actual axis and keeps the selected
+width fixed when the range excludes it.
 
 When the font supports a `wdth` variation axis, Hz justification micro-adjusts the font width per-line to achieve tighter composition — the same technique used by Adobe InDesign and Hermann Zapf's Hz-program.
 
@@ -537,6 +594,7 @@ pnpm build:package # Build library (WASM + ESM + CJS + types)
 pnpm test:package  # Exercise built ESM and CommonJS exports
 pnpm test:tex      # Check the package against recorded LuaLaTeX output
 pnpm test:tex --sweep # Compare intermediate widths with a local LuaLaTeX installation
+pnpm test:harfbuzz # Compare packaged plain and styled advances to the local hb-shape CLI
 pnpm reference:tex --check # Regenerate reference data in memory and check it against the repository
 pnpm test:consumer # Bundle a React app and verify rendered lines in Chromium
 pnpm test:rich     # Hydrate and reflow semantic HTML in all three browser engines
@@ -549,6 +607,17 @@ pnpm test          # Run Rust tests
 The demo and library builds each replace `dist/`. Run the matching tests
 before switching builds.
 
-## License
+## License and attribution
 
-MIT
+The project uses the [MIT license](LICENSE). The WASM engine incorporates
+[HarfRust 0.16.2](https://github.com/harfbuzz/harfrust) with optional script
+shapers and [Hypher 0.1.8](https://github.com/typst/hypher) with runtime
+dictionary loading. The 17 dictionaries retain their individual licenses.
+Keep `dist/wasm/THIRD_PARTY_NOTICES.txt` and `dist/wasm/woff2-LICENSE.txt`
+with redistributed assets. The [notices](https://github.com/currentspace/knuth-plass-wrap/blob/main/public/THIRD_PARTY_NOTICES.txt)
+include the Rust dependencies, Unicode data, WOFF2 decoder and pattern credits.
+
+The comparison site also uses [Justif](https://github.com/lyallcooper/justif)
+and [Google Fonts](https://github.com/currentspace/knuth-plass-wrap/blob/main/fonts/OFL.txt).
+After changing dependencies, build WASM and run `node scripts/generate-notices.mjs`.
+Use `--check` to verify the committed notices without changing them.

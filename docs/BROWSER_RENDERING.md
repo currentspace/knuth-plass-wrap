@@ -68,9 +68,15 @@ Try changing the width and selecting part of the link.
 Set `hyphenate: true` to load available language dictionaries. The HTML
 adapter reads the nearest `lang` and honors `hyphens: none` and
 `white-space: nowrap`. The headless API uses preloaded dictionaries.
-Missing dictionaries leave authored breaks available. Dictionary divisions
-stay inside complete words. Text split across styled elements needs
-explicit break hints. The renderer uses stable syllable spans and an empty
+Missing dictionaries leave authored breaks available. An explicit
+`refresh()` retries failed font and dictionary requests. Resize events
+reuse successful loads without repeatedly requesting failed assets.
+Installing or replacing the active dictionary updates mounted views.
+The engine looks up a complete word across inline elements if every part
+permits automatic breaks and uses the same language tag. A soft hyphen
+or `<wbr>` takes priority. Accented letters can be composed for lookup
+without changing the source string or its UTF-16 offsets.
+The renderer uses stable syllable spans and an empty
 `<wbr>` at the chosen opportunity. A CSS pseudo-element draws the mark.
 Author soft hyphens stay in the source, with their browser-selected
 display suppressed while enhanced.
@@ -134,12 +140,17 @@ a link. Permitted boundaries can receive extra spacing and break
 without a hyphen. This is a horizontal Unicode baseline. Language-specific
 publishing conventions and every CSS line-break mode are outside its scope.
 
-Single-direction Arabic and Hebrew require browser measurement and
-a matching `dir="rtl"`. Set `lang` on the paragraph so the browser can
-select appropriate forms. The browser handles joining and visual order.
-The adapter uses word spacing and disables tracking and hyphenation.
-Mixed-direction paragraphs and explicit directional controls use
-native wrapping.
+The adapters also accept Armenian, Georgian, Devanagari, Bengali,
+Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam and Sinhala.
+ICU finds word boundaries in Thai, Lao, Khmer and Myanmar text. Those
+boundaries permit breaks without adding inter-character spacing.
+Single-direction text can mix scripts when the chosen fonts cover them.
+
+For single-direction Arabic or Hebrew set `dir="rtl"` and
+`lang` on the paragraph. The adapter uses word spacing and disables
+tracking and automatic hyphenation. Mixed-direction paragraphs and
+explicit directional controls use native wrapping. Script shaping
+alone does not resolve bidirectional text.
 
 The supported inline tags are `a`, `span`, `em`, `strong`, `b`,
 `i`, `code`, `mark`, `small`, `abbr`, `time`, `cite`, `kbd`, `samp`, `var`,
@@ -255,18 +266,31 @@ and nonlinear variable-font response are outside that guarantee.
 
 ## From glyph advances to CSS
 
-The engine sets language and direction on the shaping buffer, as described
+The standard WASM build enables all eight of HarfRust's specialized
+script shapers. Each shaping buffer gets one script. The engine splits
+mixed text at script changes on grapheme boundaries, so a Latin prefix
+does not disable Indic shaping. A change in break policy alone preserves
+kerning and ligatures. The engine sets language and direction as described
 in the [HarfBuzz manual](https://harfbuzz.github.io/setting-buffer-properties.html).
 The original language tag stays available for shaping while dictionary
 lookup can fall back from a regional tag to its primary language.
+Registered rich runs let the shaper infer direction from the text.
+The web profile measures in 1/64 of a font unit and converts the summed
+advance to CSS pixels. Apple tracking uses 72 points per 96 CSS pixels.
+Retained spaces include kerning with both neighbors in the same style.
+The TeX profile uses integer font units and independent interword glue
+to match LuaHBTeX. The profile is part of the measurement cache key.
+Incomplete shaping buffers are excluded from that cache.
 [Unicode line breaking](https://www.unicode.org/reports/tr14/) guides
 mandatory breaks, nonbreaking spaces and soft hyphens. Output ranges
 partition the original JS string in UTF-16 code units. A generated
 hyphen has no source character. The plain paragraph adapter uses those
 ranges when copying a selection entirely inside a paragraph.
 
-For plain-text width-axis adjustment, set `hz` to a range surrounding
-100 that the supplied font supports. The solver estimates capacity at
+The HTML adapters read the computed `font-stretch` as the starting width.
+For width-axis adjustment, set `hz` to an absolute range around this
+coordinate (`fontStretch` in the plain API, default 100). A static font
+has no axis adjustment. The solver estimates capacity at
 the endpoints. It then shapes each chosen line as a whole at the final
 axis setting, including kerning and any visible hyphen. It searches
 toward the narrower endpoint if the available space shrink is insufficient.
@@ -278,22 +302,23 @@ advance and reports residual overflow. The renderer applies the resulting
 `wordSpacing` value and lets CSS justify shorter lines. The browser
 adapter observes the content box and schedules changes in an animation
 frame to avoid [ResizeObserver delivery loops](https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver#observation_errors).
-The plain-text adapter leaves rendered-line measurements to the tests.
-Rich paragraphs verify the painted geometry after layout.
+The plain-text adapter checks both painted edges of RTL lines because
+overflow on the left can escape a scroll-width check. A discrepancy
+over 0.5 CSS px returns the paragraph to native wrapping. Left-to-right
+plain text needs no line probes. Rich paragraphs verify the painted
+geometry after layout.
 
 ## Measurements
 
-The six controlled demo cases previously had up to 4.188 CSS px of
-right-edge overflow. The maximum after the change was 0.047 px. A separate
-plain-text website test used each case's recommended width and 237.5, 310, 363.75
+The plain-text website test used each case's recommended width and 237.5, 310, 363.75
 and 501 CSS px. It exercised the real font files, regional English
 hyphenation, width adjustment on supported fonts and live resizes.
 
 | Browser engine | Lines checked | Worst right-edge overflow |
 | --- | ---: | ---: |
-| Chromium 161 | 244 | 0.0782 px |
-| Firefox 162 | 244 | 0.0834 px |
-| WebKit 27.2 | 244 | 0.0521 px |
+| Chromium | 244 | 0.0157 px |
+| Firefox | 244 | 0.1334 px |
+| WebKit | 244 | 0.0077 px |
 
 Values are rounded up. The browser test fails at 0.5 CSS px. It also
 checks copying, native fallback, shared font lifetimes and restoration.
@@ -303,7 +328,7 @@ devices and arbitrary third-party fonts still need validation.
 The separate engine check covered 14 TTF files, six paragraphs, seven
 width settings, two hyphenation settings and two justification profiles.
 With the longer link fixture, remeasuring complete lines found four
-lines over by more than 0.1 px out of 20,409 across 2,352 layouts.
+lines over by more than 0.1 px out of 20,324 across 2,352 layouts.
 All four remaining cases had hyphenation off and a single indivisible
 word wider than the measure. Both browser adapters use native text for
 such paragraphs. These numbers are calculated advances, separate from
@@ -311,11 +336,24 @@ the browser observations above.
 
 The Node 26 benchmark alternated byte input and a registered handle over
 ten nearby widths with 20 warmups and 100 measurements per path. Median
-engine times were about 2.1 ms versus 0.1 ms for Literata and 4.2 ms
-versus 0.09 ms for Roboto Flex. Registration, downloading, DOM layout
+engine times were about 1.07 ms versus 0.13 ms for Literata and 1.14 ms
+versus 0.11 ms for Roboto Flex. Registration, downloading, DOM layout
 and painting are excluded. Each registered font retains its shaping
-data and at most 4,096 cached measurements. Runs longer than 512 UTF-8
-bytes bypass the cache.
+data, up to eight variable instances, 16 plans and 4,096 measurements
+in two batches. HarfRust matches plans using script, direction, language,
+features and the applicable font variations. Measurements additionally
+distinguish text, size, axes and profile. Runs longer than 512 UTF-8 bytes
+bypass the measurement cache. Releasing the last handle drops these caches.
+The WASM module keeps loaded dictionaries independently of font lifetime.
+
+Run `pnpm test:harfbuzz` after `pnpm build:package` with `hb-shape` on
+the path. This compares whole-run advances from the native HarfBuzz CLI
+to the public plain and styled APIs. It uses four bundled fonts and
+additional system faces when installed. With HarfBuzz 15.2.0 on macOS,
+the largest difference across 14 fonts was 0.0131 CSS px. The samples
+include Arabic joining, Devanagari conjuncts, decomposed Hangul, kerning
+across spaces and Apple tracking. Matching an advance does not establish
+glyph-by-glyph equivalence or native browser paint.
 
 ## Limits and verification
 

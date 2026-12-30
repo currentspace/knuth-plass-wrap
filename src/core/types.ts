@@ -51,6 +51,8 @@ export interface LayoutOptions {
   lineWidth: number;
   /** CSS font-weight. Passed to HarfBuzz for variable font shaping. Default: `400`. */
   fontWeight?: number;
+  /** Starting width axis as a percentage of normal. Default: 100. */
+  fontStretch?: number;
   /** Enable standard ligatures in HarfBuzz shaping. Default: `true`. */
   liga?: boolean;
   /** Optical sizing axis value for HarfBuzz shaping.

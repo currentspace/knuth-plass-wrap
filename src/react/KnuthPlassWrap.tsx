@@ -2,33 +2,28 @@ import { keyedLines } from "../lib/keyed-lines.js";
 import {
   use,
   useMemo,
+  useInsertionEffect,
   useCallback,
   useState,
   useDeferredValue,
   type ReactNode,
   type CSSProperties,
 } from "react";
-import { init } from "../core/wasm.js";
+import { useEngine } from "../hooks/useEngine.js";
+import { fontSource } from "../core/font-source.js";
 import { layoutWithSharedFont } from "../core/font-pool.js";
 import { useLayoutFont } from "../hooks/useLayoutFont.js";
+import { stretchPercent } from "../core/typography.js";
 import { lineStyle } from "../core/line-style.js";
 import { SIMILAR_DEM } from "../core/constants.js";
 import {
-  registerFontBinary,
-  registerFontBinaryMap,
+  prepareFontBinary,
+  prepareFontBinaryMap,
 } from "../lib/resolve-font-binary.js";
-import { ensureRawFont } from "../lib/decode-woff2.js";
-import { loadHyphenationLangs } from "../core/hyphenation.js";
 
-// Suspend on a stable promise, but keep the source visible after a failed
-// asset load even when the caller has no separate error boundary.
-function recover<T>(resource: Promise<T>): Promise<T | Error> {
-  return resource.catch((cause: unknown) => cause instanceof Error ? cause : new Error(String(cause)));
-}
-const fontCache = new Map<string, Promise<ArrayBuffer | Error>>();
 const fontMapCache = new WeakMap<
   Record<number, ArrayBuffer>,
-  ReturnType<typeof registerFontBinaryMap>
+  ReturnType<typeof prepareFontBinaryMap>
 >();
 
 // React discards useMemo values when the first render suspends. Reuse the
@@ -40,40 +35,10 @@ function registerFontMap(fonts: Record<number, ArrayBuffer>) {
       binary,
       weight: Number(weight),
     }));
-    registration = registerFontBinaryMap("KPFont", entries);
+    registration = prepareFontBinaryMap("KPFont", entries);
     fontMapCache.set(fonts, registration);
   }
   return registration;
-}
-
-function fetchFont(url: string): Promise<ArrayBuffer | Error> {
-  let p = fontCache.get(url);
-  if (!p) {
-    p = recover(fetch(url)
-      .then((r) => {
-        if (!r.ok) throw new Error(`Failed to load font (${r.status})`);
-        return r.arrayBuffer();
-      })
-      .then((buf) => ensureRawFont(buf)));
-    fontCache.set(url, p);
-  }
-  return p;
-}
-
-let _initPromise: Promise<null | Error> | null = null;
-function ensureWasmInit(): Promise<null | Error> {
-  _initPromise ??= recover(init().then(() => null));
-  return _initPromise;
-}
-
-const _hyphenCache = new Map<string, Promise<null | Error>>();
-function ensureHyphenationData(lang: string): Promise<null | Error> {
-  let p = _hyphenCache.get(lang);
-  if (!p) {
-    p = recover(loadHyphenationLangs([lang]).then(() => null));
-    _hyphenCache.set(lang, p);
-  }
-  return p;
 }
 
 export interface KnuthPlassWrapProps {
@@ -99,7 +64,7 @@ export interface KnuthPlassWrapProps {
   /** CSS font-style. Default: "normal". */
   fontStyle?: string;
   /** CSS font-stretch or wdth value. Default: "100%". */
-  fontStretch?: string;
+  fontStretch?: string | number;
   /** Line height multiplier. Default: 1.6. */
   lineHeight?: number;
   /** Text color. Default: "#2a2623". */
@@ -181,10 +146,11 @@ export function KnuthPlassWrap({
   style,
   fallback,
 }: KnuthPlassWrapProps): ReactNode {
-  const wasmError = use(ensureWasmInit());
-  const dictionaryError = hyphenate && !wasmError ? use(ensureHyphenationData(lang)) : undefined;
-
-  const fetched = fontUrl && !fontDataProp ? use(fetchFont(fontUrl)) : null;
+  // Start the file request alongside WASM. Suspense retries share the same
+  // decoded bytes with other paragraphs, including the HTML adapters.
+  const source = useMemo(() => fontUrl && !fontDataProp ? fontSource(fontUrl) : null, [fontUrl, fontDataProp]);
+  const engine = useEngine(hyphenate && !!(fontDataProp ?? fontDataMap ?? source), lang);
+  const fetched = source ? use(source.ready) : null;
   const fetchedData = fetched instanceof Error ? null : fetched;
   const numericWeight = fontWeight;
 
@@ -198,16 +164,23 @@ export function KnuthPlassWrap({
     return null;
   }, [fontDataProp, fetchedData, fontDataMap, numericWeight]);
 
-  let registration;
-  if (!fontFamily && fontData) {
-    registration = fontDataMap
+  let registration: ReturnType<typeof prepareFontBinary> | undefined;
+  if (!fontFamily && fontData && typeof FontFace !== "undefined" && typeof document !== "undefined") {
+    registration = fontDataMap && !fontDataProp && !fetchedData
       ? registerFontMap(fontDataMap)
-      : registerFontBinary("KPFont", fontData);
-    if (typeof document !== "undefined") use(registration.ready);
+      : prepareFontBinary("KPFont", fontData);
+    use(registration.ready);
   }
   const effectiveFamily = fontFamily ?? registration?.name;
 
-  const failure = wasmError ?? dictionaryError ?? registration?.error ?? (fetched instanceof Error ? fetched : null);
+  const fontError = registration?.error ?? (fetched instanceof Error ? fetched : null);
+  const failure = engine.error ?? fontError;
+  useInsertionEffect(() => {
+    if (fontError) { source?.forget(); return; }
+    const releaseSource = source?.retain();
+    const releaseFace = registration?.retain();
+    return () => { releaseFace?.(); releaseSource?.(); };
+  }, [source, registration, fontError]);
   useLayoutFont(failure ? null : fontData);
   const [availableWidth, setAvailableWidth] = useState(0);
   const observe = useCallback((element: HTMLDivElement | null) => {
@@ -221,6 +194,7 @@ export function KnuthPlassWrap({
   const deferredLineWidth = useDeferredValue(lineWidth ?? availableWidth);
   const automaticSize = opticalSizing === "auto" ? fontSize : 0;
   const wasmOpsz = typeof opticalSizing === "number" ? opticalSizing : automaticSize;
+  const wasmStretch = stretchPercent(fontStretch);
   const wasmItal = fontStyle === "italic" || fontStyle === "oblique" ? 12 : 0;
 
   const lines = useMemo(() => {
@@ -231,12 +205,13 @@ export function KnuthPlassWrap({
         fontSize,
         lineWidth: deferredLineWidth,
         fontWeight: numericWeight,
+        fontStretch: wasmStretch,
         liga,
         opsz: wasmOpsz,
         ital: wasmItal,
         profile,
         hyphenate,
-        lang,
+        lang: engine.lang,
         dir,
         writingMode,
         similarityDemerits: similarity ? SIMILAR_DEM : 0,
@@ -255,9 +230,10 @@ export function KnuthPlassWrap({
     liga,
     wasmOpsz,
     wasmItal,
+    wasmStretch,
     profile,
     hyphenate,
-    lang,
+    engine,
     dir,
     writingMode,
     similarity,
@@ -271,7 +247,7 @@ export function KnuthPlassWrap({
     fontSize,
     fontWeight: numericWeight,
     fontStyle,
-    fontStretch,
+    fontStretch: `${wasmStretch}%`,
     lineHeight: `${lh}px`,
     color,
     writingMode,
@@ -298,7 +274,7 @@ export function KnuthPlassWrap({
           data-kp-break={line.breakKind}
           style={{
             ...typography,
-            ...lineStyle(line, wasmOpsz, liga),
+            ...lineStyle(line, wasmOpsz, liga, wasmItal),
             width: deferredLineWidth,
             minHeight: lh,
           }}

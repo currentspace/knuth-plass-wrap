@@ -1,6 +1,7 @@
+import { rtlText, stretchPercent, supportedText } from "./typography.js";
 import { acquireFace, contentWidth, type Face } from "./browser-fonts.js";
 import { layoutWithSharedFont, retainFont } from "./font-pool.js";
-import { loadHyphenationLangs } from "./hyphenation.js";
+import { dictionaryVersion, loadHyphenationLangs, missingDictionary, subscribeDictionaries } from "./hyphenation.js";
 import { lineStyle } from "./line-style.js";
 import { init } from "./wasm.js";
 import type { LayoutOptions, Line } from "./types.js";
@@ -65,16 +66,32 @@ function renderLine(line: Line, text: string, family: string, opsz: number, liga
   return span;
 }
 
+// An RTL line can extend past the left edge without increasing scrollWidth.
+// Check only this path, after all the lines have been written.
+function overflowsRtlLine(span: HTMLElement): boolean {
+  const range = document.createRange();
+  range.selectNodeContents(span);
+  const text = range.getBoundingClientRect();
+  const box = span.getBoundingClientRect();
+  return text.width > 0 && (text.left < box.left - 0.5 || text.right > box.right + 0.5);
+}
+
 /** Progressively enhance a plain, horizontal paragraph without requiring React. */
 export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions): ParagraphController {
   const original = Array.from(element.childNodes);
   const text = element.textContent;
-  const lang = options.lang ?? (element.closest("[lang]")?.getAttribute("lang") ?? "en");
+  const rtl = rtlText(text);
+  const language = () => options.lang ?? element.closest("[lang]")?.getAttribute("lang") ?? "en";
+  const automatic = !rtl && !!options.hyphenate;
+  let lang = language();
+  let version = 0;
+  let dictionaryError: string | undefined;
   let status: ParagraphController["status"] = "loading";
   let reason: string | null = null;
   let observer: ResizeObserver | undefined;
   let pending: number | undefined;
   let releaseFont: (() => void) | undefined;
+  let unsubscribe: (() => void) | undefined;
   let releaseFace: (() => void) | undefined;
   let font: Face | undefined;
   let width = 0;
@@ -94,6 +111,7 @@ export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions
   }
 
   function release(): void {
+    unsubscribe?.();
     observer?.disconnect();
     if (pending !== undefined) cancelAnimationFrame(pending);
     releaseFont?.();
@@ -114,13 +132,28 @@ export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions
     reason = why;
   }
 
+  // Keep the font lease on a dictionary failure. A later installation or
+  // explicit refresh can then recover without downloading the font again.
+  async function requestDictionary(tag: string): Promise<void> {
+    try {
+      await loadHyphenationLangs([tag]);
+    } catch (error) {
+      if (tag === lang) dictionaryError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
   function refresh(): void {
+    dictionaryError = undefined;
+    draw();
+  }
+
+  function draw(): void {
     if (!font || status === "destroyed") return;
     if (!untouched() || !element.isConnected) { destroy(); return; }
     const css = getComputedStyle(element);
     width = contentWidth(css);
     if (!(width > 0)) { native("No available width"); return; }
-    if (css.writingMode !== "horizontal-tb" || css.direction !== "ltr" ||
+    if (css.writingMode !== "horizontal-tb" || css.direction !== (rtl ? "rtl" : "ltr") ||
         css.fontStyle !== "normal" || css.textTransform !== "none" ||
         css.fontVariantCaps !== "normal" ||
         !["normal", "pre-line"].includes(css.whiteSpace) ||
@@ -128,6 +161,22 @@ export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions
         (css.letterSpacing !== "normal" && parseFloat(css.letterSpacing) !== 0) ||
         parseFloat(css.textIndent) !== 0) {
       native("Unsupported paragraph style");
+      return;
+    }
+    const current = language();
+    if (current !== lang) {
+      lang = current;
+      dictionaryError = undefined;
+    }
+    const hyphenate = automatic && css.hyphens !== "none";
+    if (automatic) version = dictionaryVersion(lang);
+    if (hyphenate && missingDictionary(lang)) {
+      native(dictionaryError ?? "Loading dictionary");
+      if (dictionaryError === undefined) void requestDictionary(lang).then(schedule);
+      return;
+    }
+    if (css.hyphens === "none" && text.includes("\u00ad")) {
+      native("Soft hyphens disabled by CSS");
       return;
     }
     const fontSize = parseFloat(css.fontSize);
@@ -138,7 +187,8 @@ export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions
     const input = css.whiteSpace === "normal" ? text.replace(/[\r\n\f]/g, " ") : text;
     const lines = layoutWithSharedFont(font.data, {
       text: input, fontSize, fontWeight: parseFloat(css.fontWeight), lineWidth: width,
-      lang, dir: "ltr", liga, opsz, hyphenate: options.hyphenate,
+      fontStretch: stretchPercent(css.getPropertyValue("font-stretch")),
+      lang, dir: rtl ? "rtl" : "ltr", liga, opsz, hyphenate,
       profile: options.profile, similarityDemerits: options.similarityDemerits, hz: options.hz,
     });
     if (!lines.length || lines.some((line) => line.missingGlyphs || line.overfull)) {
@@ -146,17 +196,33 @@ export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions
       return;
     }
     const family = font.face.family;
-    rendered = lines.map((line) => renderLine(line, text, family, opsz, liga));
+    rendered = lines.map((line) => {
+      const span = renderLine(line, text, family, opsz, liga);
+      span.lang = lang;
+      return span;
+    });
     element.replaceChildren(...rendered);
+    if (rtl && rendered.some(overflowsRtlLine)) {
+      native("Rendered RTL line exceeds the available width");
+      return;
+    }
     element.addEventListener("copy", copySource);
     status = "enhanced";
     reason = null;
   }
 
+  function schedule() {
+    if (status === "destroyed") return;
+    pending ??= requestAnimationFrame(() => {
+      pending = undefined;
+      draw();
+    });
+  }
+
   async function start(): Promise<void> {
     if (!text.trim() || element.childElementCount || element.isContentEditable ||
         typeof ResizeObserver === "undefined" || typeof FontFace === "undefined" ||
-        /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Common}\p{Script=Inherited}]/u.test(text)) {
+        !supportedText(text) || (rtl && text.includes("\u00ad"))) {
       native("Requires plain horizontal text with supported scripts");
       return;
     }
@@ -164,23 +230,24 @@ export function enhanceParagraph(element: HTMLElement, options: ParagraphOptions
     releaseFace = asset.release;
     try {
       const [loaded] = await Promise.all([asset.ready, init().then(async () => {
-        if (options.hyphenate) await loadHyphenationLangs([lang]);
+        if (automatic && status !== "destroyed" && getComputedStyle(element).hyphens !== "none" &&
+            missingDictionary(lang)) await requestDictionary(lang);
       })]);
       if (status === "destroyed") return;
       font = loaded;
       releaseFont = retainFont(font.data);
       if (!untouched() || !element.isConnected) { destroy(); return; }
-      refresh();
+      draw();
+      if (automatic) {
+        unsubscribe = subscribeDictionaries(() => {
+          const next = dictionaryVersion(lang);
+          if (version !== next) schedule();
+          version = next;
+        });
+      }
       observer = new ResizeObserver(([entry]) => {
         if (!element.isConnected) destroy();
-        else if (pending === undefined && Math.abs(width - entry.contentRect.width) > 0.01) {
-          // A reflow changes the observed block height. Commit outside the
-          // observer delivery cycle and coalesce consecutive width changes.
-          pending = requestAnimationFrame(() => {
-            pending = undefined;
-            refresh();
-          });
-        }
+        else if (Math.abs(width - entry.contentRect.width) > 0.01) schedule();
       });
       observer.observe(element);
     } catch (error) {

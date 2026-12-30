@@ -1,93 +1,47 @@
-# HarfRust
+# harfrust-lite
 
-<div align="center">
-<p><img src="HarfRust.png" alt="HarfRust Logo" width="256" align="center"/></p>
+This is the text shaper for knuth-plass-wrap, derived from
+[HarfRust 0.16.2](https://github.com/harfbuzz/harfrust/tree/bc38b4e8f1e42a67b063e23151346edcabdb0a91/harfrust).
+HarfRust is a Rust port of HarfBuzz descended from RustyBuzz. This release
+tracks HarfBuzz 15.2.0. See the [MIT license](LICENSE), the
+[Unicode data license](LICENSE-UNICODE) and the [upstream changelog](CHANGELOG.md).
 
-[![Build Status](https://github.com/harfbuzz/harfrust/actions/workflows/main.yml/badge.svg)](https://github.com/harfbuzz/harfrust/actions/workflows/main.yml)
-[![Crates.io](https://img.shields.io/crates/v/harfrust.svg)](https://crates.io/crates/harfrust)
-[![Documentation](https://docs.rs/harfrust/badge.svg)](https://docs.rs/harfrust)
+The starting point is the published `harfrust-0.16.2.crate` with SHA-256
+`d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f`.
+The local manifest omits workspace tools and enables shapers individually.
+The web build enables all eight standard script shapers, Apple table
+support and legacy kerning. The WASM crate's `script-shapers` feature
+selects this crate's defaults. To check a custom reduced build, run
+`cargo check --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --no-default-features`
+from the project root. A disabled script uses the generic OpenType shaper,
+which can return an incorrect width even if all glyphs are present.
 
-</div>
+- Khmer and Myanmar use Indic modules. USE requires Arabic joining.
+  Indic version 3 tags select USE when present. A disabled shaper falls
+  back to the generic shaper.
+- The generic shaper has a stable address because the AAT planner uses
+  pointer identity to detect it.
+- Upstream's optional `wasm` feature is for executing a font's own shaping
+  module. The web build leaves it disabled.
 
-HarfRust is a Rust port of [HarfBuzz](https://github.com/harfbuzz/harfbuzz) text shaping engine.
-See [Major changes](#major-changes) below for major differences between HarfRust and HarfBuzz.
+## Tests
 
-## Local fork note
+Run `pnpm test:harfrust` from the project root. The local tests reuse the
+repository's Roboto for tests that just need a font. Some tests need
+specific upstream fixtures omitted from the published crate. To run these
+too, extract the pinned upstream source archive outside this repository.
+From the project root, set `upstream` to that extracted source root and run
 
-This `harfrust-lite` crate is a vendored fork of upstream HarfRust 0.6.0 for
-`knuth-plass-wrap`. The source is kept close to upstream, with local Cargo
-metadata and feature gates around optional script shapers so the WASM build can
-compile only the shaping code it needs.
+```sh
+work=$(mktemp -d)
+mkdir -p "$work/crates/harfrust-lite"
+cp -R crates/harfrust-lite/Cargo.toml crates/harfrust-lite/src "$work/crates/harfrust-lite/"
+ln -s "$PWD/fonts" "$work/fonts"
+ln -s "$upstream/harfrust/tests" "$work/crates/harfrust-lite/tests"
+ln -s "$upstream/harfrust/benches" "$work/crates/harfrust-lite/benches"
+ln -s "$upstream/fuzz" "$work/crates/fuzz"
+HARFRUST_BUDGET_FONTS="$PWD/fonts" RUSTFLAGS="--cfg harfrust_fixtures" \
+  cargo test --manifest-path "$work/crates/harfrust-lite/Cargo.toml" --all-features --lib -- --include-ignored
+```
 
-HarfRust started as a fork of [RustyBuzz](https://docs.rs/rustybuzz) to explore porting from `ttf-parser` to
-[`read-fonts`](https://docs.rs/read-fonts) to avoid shipping (and maintaining)
-multiple implementations of core font parsing for [`skrifa`](https://docs.rs/skrifa) consumers.
-Further context in https://github.com/googlefonts/fontations/issues/956.
-
-Matches HarfBuzz [v13.0.0](https://github.com/harfbuzz/harfbuzz/releases/tag/13.0.0).
-
-## Why?
-
-https://github.com/googlefonts/oxidize outlines Google Fonts motivations to try to migrate font
-production and consumption to Rust.
-
-## Major changes
-
-- No font size property. Shaping is always using UnitsPerEm. You should scale the result manually.
-- Most of the font loading and parsing is done using [`read-fonts`](https://docs.rs/read-fonts).
-- HarfRust doesn't provide any integration with external libraries, so no FreeType, CoreText, or Uniscribe/DirectWrite font-loading integration, and no ICU, or GLib Unicode-functions integration, as well as no `graphite2` library support.
-- `mort` table is not supported, since it's deprecated by Apple.
-- No `graphite` font support.
-
-## Conformance
-
-The following conformance issues need to be fixed:
-
-- HarfRust for the most part passes the HarfBuzz test and fuzzing suites, but there are some known issues. See [HARFBUZZ.md](./HARFBUZZ.md) for details.
-- Malformed fonts will cause an error. HarfBuzz uses fallback/dummy shaper in this case.
-- No Arabic fallback shaper. This requires the ability to build lookups on the fly. In HarfBuzz (C++) this requires serialization code that is associated with subsetting.
-- Experimental HarfBuzz features like most of the boring-expansion-spec are not supported yet.
-
-## Performance
-
-HarfRust is less than 25% slower than HarfBuzz on most common fonts. For a comparison see this [spreadsheet][3].
-You can run `cargo bench` to see the performance of HarfRust on your machine.
-
-
-## Notes about the port
-
-HarfRust is not a full port of HarfBuzz. HarfBuzz (C++ edition) can roughly be split into 6 parts:
-
-1. shaping, ported to HarfRust
-2. Unicode routines, ported to HarfRust
-3. font parsing, handled by [`read-fonts`](https://docs.rs/read-fonts)
-4. subsetting, handled by [`skera`](https://github.com/googlefonts/fontations/tree/main/skera)
-5. custom containers and utilities (HarfBuzz doesn't use C++ standard library), reimplemented in [`fontations`](https://github.com/googlefonts/fontations) where appropriate (e.g. int set)
-6. glue for system/3rd party libraries, not ported
-
-## Safety
-
-The library is completely safe.
-
-There are no `unsafe` in this library and in most of its dependencies (excluding `bytemuck`).
-
-## Developer documents
-
-For notes on the backporting process of HarfBuzz code, see [docs/backporting.md](docs/backporting.md).
-
-For notes on generating state machine using `ragel`, see [docs/ragel.md](docs/ragel.md).
-
-The following HarfBuzz _studies_ are relevant to HarfRust development:
-
-- 2025 - [Introducing HarfRust][2]
-- 2025 – [Caching][1]
-
-## License
-
-HarfRust is licensed under the **MIT** license.
-
-HarfBuzz is [licensed](https://github.com/harfbuzz/harfbuzz/blob/main/COPYING) under the **Old MIT**
-
-[1]: https://docs.google.com/document/d/1_VgObf6Je0J8byMLsi7HCQHnKo2emGnx_ib_sHo-bt4/preview
-[2]: https://docs.google.com/document/d/1aH_waagdEM5UhslQxCeFEb82ECBhPlZjy5_MwLNLBYo/preview
-[3]: https://docs.google.com/spreadsheets/d/1lyPPZHXIF8gE0Tpx7_IscwhwaZa4KOpdt7vnV0jQT9o/preview
+The upstream fixture files stay out of both distributions.
